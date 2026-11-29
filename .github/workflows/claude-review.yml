@@ -7,6 +7,8 @@ on:
 
 jobs:
   review:
+    # Only ready PRs; drafts never start a run.
+    if: github.event.pull_request.draft == false
     uses: tn8or/ci-workflow/.github/workflows/claude-review.yml@main
     secrets: inherit
     permissions:
