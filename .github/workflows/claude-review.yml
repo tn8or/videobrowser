@@ -7,12 +7,13 @@ on:
 
 jobs:
   review:
-    # Only ready PRs; drafts never start a run.
-    if: github.event.pull_request.draft == false
+    # Only ready, same-repo PRs; drafts and forks never start a run.
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     uses: tn8or/ci-workflow/.github/workflows/claude-review.yml@main
-    # Pass only the key the review needs, not every repo secret.
+    # Pass only the review credentials, not every repo secret.
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
     permissions:
       contents: read
       pull-requests: write
