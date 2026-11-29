@@ -10,7 +10,9 @@ jobs:
     # Only ready PRs; drafts never start a run.
     if: github.event.pull_request.draft == false
     uses: tn8or/ci-workflow/.github/workflows/claude-review.yml@main
-    secrets: inherit
+    # Pass only the key the review needs, not every repo secret.
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
     permissions:
       contents: read
       pull-requests: write
