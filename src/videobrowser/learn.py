@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 
 import numpy as np
 
+from videobrowser.pictures import LOOKS, unpack
 from videobrowser.ratings import RatingsDB
 
 BLEND_FROM = 30
@@ -57,7 +58,18 @@ NUMERIC = (
     "rider_share", "group_share", "closing",
 )
 HELD_BACK = ("kerb_share", "pieces", "hour", "riding_share", "brake_g", "accel_g", "lean_max")
-_NUMERIC = frozenset(NUMERIC)
+# What the picture looks like (``pictures.py``). Same rule as above, applied
+# by ``fit`` itself: a look joins the model once half the votes carry it
+# (after ``videobrowser pictures`` and a shorts run on the voted days).
+LOOK_NAMES = tuple(LOOKS)
+# "Looks like the moments you voted up": the votes of the moments whose
+# picture is nearest, from other days only (``_looks_liked``).
+LIKED = "looks_liked"
+KNN_K = 15
+KNN_TAU = 0.02
+KNN_MIN = 20  # voted moments with a picture before it counts
+KNN_PRIOR = 2.0  # pseudo-votes at the overall up rate, so few neighbours say little
+_NUMERIC = frozenset((*NUMERIC, *LOOK_NAMES, LIKED))
 FLAGS: tuple[str, ...] = ()  # was ("kneepuck", "red_lamp", "gopro_gps")
 USE_MISSING_FLAGS = False
 USE_CATEGORIES = False  # theme, pace, camera, event type
@@ -71,6 +83,11 @@ NAMES = {
     "turn_rate_max": "sharpest turn", "cornering_share": "time in corners", "lean_max": "deepest lean",
     "rider_share": "time with a rider in view", "group_share": "time with a group in view",
     "closing": "closing in on a rider", "kneepuck": "knee down", "red_lamp": "red signal lamp", "gopro_gps": "GoPro GPS",
+    "look_track": "looks like racing on track (vs paddock)", "look_corner": "looks like leaning into a corner",
+    "look_close": "looks like a rider right ahead", "look_group": "looks like a group racing",
+    "look_kerb": "looks like kerbs beside the bike", "look_offtrack": "looks like grass or gravel",
+    "look_cockpit": "looks like the dash fills the view", "look_sharp": "looks sharp and well lit",
+    LIKED: "looks like moments you voted up",
 }
 
 
@@ -79,7 +96,7 @@ def vectorize(features: dict) -> dict[str, float]:
     missing one gets a ``missing:`` flag instead), yes/no as 0/1, and one
     flag per theme, pace, camera and event type."""
     out: dict[str, float] = {}
-    for name in NUMERIC:
+    for name in (*NUMERIC, *LOOK_NAMES):
         value = features.get(name)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
             out[name] = float(value)
@@ -164,31 +181,102 @@ def _within_day_auc(y: np.ndarray, p: np.ndarray, days: np.ndarray) -> float | N
 
 
 @dataclass
+class Refs:
+    """The voted moments with a picture, for ``looks_liked``: unit vectors,
+    labels, sample weights and days."""
+
+    vecs: np.ndarray
+    y: np.ndarray
+    w: np.ndarray
+    days: list
+
+    @classmethod
+    def build(cls, feats: list[dict], y: np.ndarray, w: np.ndarray) -> Refs | None:
+        keep = [i for i, f in enumerate(feats) if f.get("picture")]
+        if len(keep) < KNN_MIN or len({float(y[i]) for i in keep}) < 2:
+            return None
+        vecs = np.stack([_unit(unpack(feats[i]["picture"])) for i in keep])
+        return cls(vecs, y[keep].astype(float), w[keep].astype(float), [feats[i].get("day") for i in keep])
+
+    def looks_liked(self, features: dict) -> float | None:
+        """Weighted up share of the ``KNN_K`` most alike voted moments from
+        other days than *features*' own (a moment without a day leaves out
+        only its own picture), pulled towards the overall up rate."""
+        if not features.get("picture"):
+            return None
+        v = _unit(unpack(features["picture"]))
+        if v.shape[0] != self.vecs.shape[1]:
+            return None
+        sim = self.vecs @ v
+        day = features.get("day")
+        other = np.array([d != day for d in self.days]) if day else sim < 0.9999
+        if not other.any():
+            return None
+        idx = np.flatnonzero(other)
+        top = idx[np.argsort(-sim[idx])[:KNN_K]]
+        wt = np.exp((sim[top] - sim[top].max()) / KNN_TAU) * self.w[top]
+        base = float(np.average(self.y, weights=self.w))
+        return float((wt @ self.y[top] + KNN_PRIOR * base) / (wt.sum() + KNN_PRIOR))
+
+    def to_json(self) -> dict:
+        from videobrowser.pictures import pack
+
+        return {"vecs": [pack(v) for v in self.vecs], "y": self.y.tolist(), "w": self.w.tolist(), "days": self.days}
+
+    @classmethod
+    def from_json(cls, data: dict) -> Refs:
+        return cls(
+            np.stack([unpack(v) for v in data["vecs"]]), np.array(data["y"], dtype=float),
+            np.array(data["w"], dtype=float), list(data["days"]),
+        )
+
+
+def _unit(v: np.ndarray) -> np.ndarray:
+    n = float(np.linalg.norm(v))
+    return v / n if n > 0 else v
+
+
+def inputs(features: dict, refs: Refs | None) -> dict[str, float]:
+    """``vectorize`` plus ``looks_liked`` when there are voted pictures."""
+    vec = vectorize(features)
+    if refs is not None:
+        liked = refs.looks_liked(features)
+        if liked is not None:
+            vec[LIKED] = liked
+    return vec
+
+
+@dataclass
 class Model:
     names: list[str]
     coef: np.ndarray
     bias: float
     mean: np.ndarray
     std: np.ndarray
+    refs: Refs | None = None
 
     def predict(self, features: dict) -> float:
-        vec = vectorize(features)
+        vec = inputs(features, self.refs)
         # A number the moment lacks (no GPS, say) counts as an average one, not
         # as 0, which would make "no GPS" look like a very slow bike.
         x = np.array([vec.get(n, self.mean[i] if n in _NUMERIC else 0.0) for i, n in enumerate(self.names)])
         return float(_sigmoid(np.array([((x - self.mean) / self.std) @ self.coef + self.bias]))[0])
 
     def to_json(self) -> dict:
-        return {
+        out = {
             "names": self.names, "coef": self.coef.tolist(), "bias": self.bias,
             "mean": self.mean.tolist(), "std": self.std.tolist(),
         }
+        if self.refs is not None:
+            out["refs"] = self.refs.to_json()
+        return out
 
     @classmethod
     def from_json(cls, data: dict) -> Model:
         return cls(
             list(data["names"]), np.array(data["coef"], dtype=float), float(data["bias"]),
             np.array(data["mean"], dtype=float), np.array(data["std"], dtype=float),
+            Refs.from_json(data["refs"]) if data.get("refs") else None,
         )
 
 
@@ -218,8 +306,19 @@ def training_set(db: RatingsDB) -> tuple[list[dict], np.ndarray, np.ndarray, lis
 
 def fit(feats: list[dict], y: np.ndarray, w: np.ndarray | None = None) -> Model:
     w = np.ones(len(y)) if w is None else w
-    vecs = [vectorize(f) for f in feats]
+    refs = Refs.build(feats, y, w)
+    # Each voted moment's own looks_liked comes from other days' votes, as
+    # it will for a new day.
+    vecs = [inputs(f, refs) for f in feats]
     names = sorted({k for v in vecs for k in v})
+    # The picture inputs join once half the votes carry them; until then
+    # they would mostly stand for "the days that have pictures".
+    names = [
+        n for n in names
+        if n not in (*LOOK_NAMES, LIKED) or 2 * sum(1 for v in vecs if n in v) >= len(vecs)
+    ]
+    if LIKED not in names:
+        refs = None
     # Numbers a moment lacks are NaN here: left out of the mean and spread,
     # then filled with the mean (0 once standardised).
     x = np.array(
@@ -236,7 +335,7 @@ def fit(feats: list[dict], y: np.ndarray, w: np.ndarray | None = None) -> Model:
         mean, std = np.zeros(len(names)), np.ones(len(names))
     std = np.where(std > 1e-9, std, 1.0)
     coef, bias = _fit((x - mean) / std, y, w)
-    return Model(names, coef, bias, mean, std)
+    return Model(names, coef, bias, mean, std, refs)
 
 
 def _day_folds(days: list[str], folds: int) -> list[np.ndarray]:

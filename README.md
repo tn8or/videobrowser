@@ -50,6 +50,9 @@ source .venv/bin/activate
 # core + overlay rendering
 pip install -e .
 
+# optional: picture embeddings for the learned score (see "Pictures")
+pip install -e ".[pictures]"
+
 # optional: RaceBox session auto-download
 pip install -e ".[fetch]"
 playwright install chromium
@@ -575,6 +578,35 @@ With votes from fewer than 3 days there is no honest estimate and it counts
 0%. Your own
 crash and off-track moments always come first. Each moment's `why` says what
 the model gave it.
+
+### Pictures
+
+With the `pictures` extra installed, `scan` also embeds one frame a second
+with a CLIP image model (open_clip `ViT-B-16`, DataComp-XL weights, about
+600 MB downloaded on first use) and stores the vectors in `scan.sqlite`.
+It runs on one frame a second, next to the detector's five; `--no-pictures` leaves it out.
+Recordings scanned before this get their pictures without a rescan:
+
+```bash
+videobrowser pictures -o OUT            # every recording without pictures yet
+videobrowser shorts -o OUT              # puts them in each moment's features
+videobrowser train --explain
+```
+
+Each moment then gets two kinds of inputs for the learned score:
+
+- **Looks**: how much the picture matches one plain description against
+  another, 0..1, with no votes needed: racing on track vs parked in the
+  paddock (`look_track`), leaning into a corner, a rider right ahead, a
+  group racing, kerbs beside the bike, grass or gravel, the dash filling
+  the view, sharp vs blurry or dark (`pictures.LOOKS`).
+- **Looks like your up votes** (`looks_liked`): the votes of the 15 voted
+  moments whose picture is most alike, from other days only, so it is judged
+  the way a new day will be. It counts from 20 voted moments with a picture.
+
+Both join the model once half the votes carry them, by the same rule as the
+other features. The model then stores the voted moments' vectors (about 1 KB
+each) with its weights.
 
 ### Skipping low scorers
 

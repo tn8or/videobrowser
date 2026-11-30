@@ -32,6 +32,9 @@ dev = ["pytest>=8.0"]
 # RaceBox session auto-download (Playwright/Chromium). Requires
 # `playwright install chromium` after installing.
 fetch = ["playwright>=1.44.0"]
+# Picture embeddings for the learned score (``pictures.py``). Install the
+# CUDA torch/torchvision first on NVIDIA, so this does not pull CPU ones.
+pictures = ["open_clip_torch>=2.24"]
 
 [project.scripts]
 videobrowser = "videobrowser.cli:main"

@@ -101,6 +101,22 @@ CREATE TABLE IF NOT EXISTS tracks (
     points TEXT NOT NULL
 );
 
+-- One image embedding a second (``pictures.py``): float16 vector and the
+-- ``LOOKS`` shares as JSON. ``picture_runs`` marks a recording as done with
+-- a model, also when it had no frames.
+CREATE TABLE IF NOT EXISTS pictures (
+    recording_id TEXT NOT NULL,
+    t REAL NOT NULL,
+    vec BLOB NOT NULL,
+    looks TEXT NOT NULL,
+    PRIMARY KEY (recording_id, t)
+);
+
+CREATE TABLE IF NOT EXISTS picture_runs (
+    recording_id TEXT PRIMARY KEY,
+    model TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS clips (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     recording_id TEXT NOT NULL,
@@ -393,6 +409,44 @@ class ScanDB:
             ]
             for row in self.conn.execute("SELECT * FROM action")
         }
+
+    def save_pictures(self, recording_id: str, model: str, rows: list) -> None:
+        """*rows*: (t, vector, looks dict) from ``pictures.PictureSampler``."""
+        import numpy as np
+
+        self.conn.execute("DELETE FROM pictures WHERE recording_id = ?", (recording_id,))
+        self.conn.executemany(
+            "INSERT OR REPLACE INTO pictures(recording_id, t, vec, looks) VALUES (?, ?, ?, ?)",
+            [
+                (recording_id, round(float(t), 3), np.asarray(v, dtype="<f2").tobytes(), json.dumps(lk, sort_keys=True))
+                for t, v, lk in rows
+            ],
+        )
+        self.conn.execute(
+            "INSERT INTO picture_runs(recording_id, model) VALUES (?, ?) "
+            "ON CONFLICT(recording_id) DO UPDATE SET model = excluded.model",
+            (recording_id, model),
+        )
+        self.conn.commit()
+
+    def pictures_done(self, recording_id: str, model: str) -> bool:
+        row = self.conn.execute(
+            "SELECT model FROM picture_runs WHERE recording_id = ?", (recording_id,)
+        ).fetchone()
+        return row is not None and row["model"] == model
+
+    def recordings_with_pictures(self) -> set[str]:
+        return {r[0] for r in self.conn.execute("SELECT DISTINCT recording_id FROM pictures")}
+
+    def pictures_between(self, recording_id: str, t0: float, t1: float) -> list[tuple]:
+        """(t, vector bytes, looks JSON) of *recording_id* from *t0* to *t1*."""
+        return [
+            (r["t"], r["vec"], r["looks"])
+            for r in self.conn.execute(
+                "SELECT t, vec, looks FROM pictures WHERE recording_id = ? AND t >= ? AND t <= ? ORDER BY t",
+                (recording_id, t0, t1),
+            )
+        ]
 
     def recording_metas(self) -> list[sqlite3.Row]:
         return list(self.conn.execute("SELECT * FROM recording_meta ORDER BY start_utc"))

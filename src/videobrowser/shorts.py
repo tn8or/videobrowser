@@ -31,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -280,6 +281,21 @@ class DayData:
     # recording id -> the scan's rider box rows (``ScanDB.tracks``), inside
     # its clip windows: what a piece cut from source follows.
     tracks: dict = field(default_factory=dict)
+    # The scan database and the recordings in it with pictures
+    # (``pictures.py``), read per moment: all of a day's vectors would not
+    # fit in memory comfortably.
+    picture_db: Path | None = None
+    with_pictures: set = field(default_factory=set)
+
+    def pictures_between(self, rid: str, t0: float, t1: float) -> list[tuple]:
+        """(t, vector bytes, looks JSON) the scan stored for *rid* in *t0*..*t1*."""
+        if self.picture_db is None or rid not in self.with_pictures:
+            return []
+        rows = _picture_conn(str(self.picture_db)).execute(
+            "SELECT t, vec, looks FROM pictures WHERE recording_id = ? AND t >= ? AND t <= ? ORDER BY t",
+            (rid, t0, t1),
+        )
+        return [tuple(r) for r in rows]
 
     def facing(self, rid: str) -> str:
         """Which way the camera looks: scene flow when the scan had it, else
@@ -295,6 +311,12 @@ class DayData:
             return float(start)
         undated = sorted(r for r, c in self.clocks.items() if c.start_utc is None)
         return float(undated.index(rid) * UNDATED_LANE_S)
+
+
+@lru_cache(maxsize=4)
+def _picture_conn(path: str) -> sqlite3.Connection:
+    """A read-only connection for ``DayData.pictures_between``, kept open."""
+    return sqlite3.connect(f"{Path(path).as_uri()}?mode=ro", uri=True, check_same_thread=False)
 
 
 def load_days(db: ScanDB, out_dir: Path) -> dict[str, DayData]:
@@ -329,6 +351,10 @@ def load_days(db: ScanDB, out_dir: Path) -> dict[str, DayData]:
     for rid, samples in db.vehicles().items():
         if rid in owner:
             owner[rid].vehicles[rid] = samples
+    for rid in db.recordings_with_pictures():
+        if rid in owner:
+            owner[rid].picture_db = db.path
+            owner[rid].with_pictures.add(rid)
     for rid, day in owner.items():
         rows = db.tracks(rid)
         if rows:
@@ -1222,7 +1248,27 @@ def moment_features(m: Moment, day: DayData, min_speed: float = DEFAULT_MIN_TRAC
         features["hour"] = int(_into_local(m.utc_start, "%H"))
     features.update(_motion_features(m, day))
     features.update(_rider_features(m, day))
+    features.update(_picture_features(m, day))
     return features
+
+
+def _picture_features(m: Moment, day: DayData) -> dict:
+    """What the picture looks like over the moment (``pictures.py``): each
+    look's mean and the mean image vector, plus the day, so the learned
+    score compares a moment only with other days' votes."""
+    from videobrowser.pictures import moment_picture
+
+    if not hasattr(day, "pictures_between"):
+        return {}
+    rows = [
+        row
+        for s in m.segments
+        for row in day.pictures_between(s.recording_id, s.t_start - 0.5, s.t_end + 0.5)
+    ]
+    out = moment_picture(rows)
+    if out:
+        out["day"] = day.date_label
+    return out
 
 
 # Turn rate (deg/s) from which a stretch counts as a corner.

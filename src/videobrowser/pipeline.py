@@ -51,6 +51,7 @@ from videobrowser.motion import (
     riding_share,
     scene_motion,
 )
+from videobrowser.pictures import PictureSampler
 from videobrowser.preview import write_previews
 from videobrowser.profiles import (
     CameraMap,
@@ -438,8 +439,11 @@ def scan_recording(
     db: ScanDB,
     tracker: RiderTracker | None,
     position: str = "",
+    pictures: Any = None,
 ) -> list[Event]:
-    """*position* (e.g. "[file 3 of 12] ") leads the recording's first line."""
+    """*position* (e.g. "[file 3 of 12] ") leads the recording's first line.
+    *pictures*: a ``pictures.PictureModel`` to embed one frame a second
+    with, None to leave pictures out."""
     if db.is_processed(recording.recording_id) and not config.force:
         print(f"{position}skip {recording.recording_id} (already processed)")
         return []
@@ -501,6 +505,7 @@ def scan_recording(
     # (t, a red signal lamp lit) per frame: the session is over.
     lamp_samples: list[tuple[float, bool]] = []
     prev_image = None
+    sampler = PictureSampler(pictures) if pictures is not None else None
     lean_samples = _lean_for_recording(recording) if "puck" in profile.pipelines else []
 
     remaining = config.max_seconds
@@ -581,6 +586,8 @@ def scan_recording(
                     )
                 prev_image = frame.image
                 mount.update(global_t, frame.image)
+                if sampler is not None:
+                    sampler.add(global_t, frame.image)
                 kerb_samples.append((global_t, kerb_share(frame.image)))
                 if ground is not None:
                     ground.update(global_t, frame.image)
@@ -784,6 +791,10 @@ def scan_recording(
             own_view_per_second(own_view_samples),
         ),
     )
+    if sampler is not None:
+        rows = sampler.finish()
+        db.save_pictures(recording.recording_id, pictures.spec, rows)
+        print(f"  pictures: {len(rows)} frame(s) embedded")
     db.mark_recording(recording.recording_id, profile.name, recording.duration, processed=True)
     extra = f"  dropped {dropped} stationary" if dropped else ""
     print(

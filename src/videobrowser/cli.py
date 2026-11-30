@@ -85,6 +85,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="On cuda: run the detector as a TensorRT FP16 engine (built once next to the model)",
     )
     scan.add_argument("--force", action="store_true", help="Reprocess recordings already in the SQLite log")
+    scan.add_argument(
+        "--no-pictures",
+        action="store_true",
+        help="Don't embed one frame a second for the learned score (needs the pictures extra)",
+    )
+    scan.add_argument("--picture-model", default=None, help="open_clip MODEL:WEIGHTS for pictures")
     scan.add_argument("--previews", type=int, default=8, help="Annotated preview JPEGs per recording")
     scan.add_argument(
         "--lean-gate",
@@ -251,6 +257,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Forget every hand-set facing (for all days, also with --date) and measure again; "
         "combine with --set to start over",
     )
+
+    pictures_p = sub.add_parser(
+        "pictures",
+        help="Embed one frame a second of already scanned recordings (what the picture looks like), "
+        "for the learned score; new scans do this themselves",
+    )
+    pictures_p.add_argument("-o", "--out", type=Path, required=True, help="Scan output directory")
+    pictures_p.add_argument("--date", action="append", default=[], metavar="YYYY-MM-DD", help="Only this day (repeatable)")
+    pictures_p.add_argument("--device", default="auto", help="auto | cuda | mps | cpu")
+    pictures_p.add_argument("--picture-model", default=None, help="open_clip MODEL:WEIGHTS (default ViT-B-16:datacomp_xl_s13b_b90k)")
+    pictures_p.add_argument("--force", action="store_true", help="Embed again recordings that already have pictures")
 
     shorts = sub.add_parser(
         "shorts",
@@ -473,6 +490,45 @@ def facing_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+def pictures_cmd(args: argparse.Namespace) -> int:
+    from videobrowser.exports import recording_from_meta
+    from videobrowser.pictures import DEFAULT_MODEL, embed_recording, load_model
+    from videobrowser.pipeline import pick_device
+    from videobrowser.probe import ProbeError
+
+    out = args.out.expanduser().resolve()
+    if not (out / "scan.sqlite").exists():
+        print(f"no scan.sqlite in {out}", file=sys.stderr)
+        return 1
+    spec = args.picture_model or DEFAULT_MODEL
+    device = pick_device(args.device)
+    db = ScanDB.open(out / "scan.sqlite")
+    try:
+        metas = [m for m in db.recording_metas() if not args.date or m["date_label"] in args.date]
+        todo = [m for m in metas if args.force or not db.pictures_done(m["recording_id"], spec)]
+        print(f"pictures: {len(todo)} of {len(metas)} recording(s) to embed with {spec} on {device}")
+        if not todo:
+            return 0
+        model = load_model(spec, device)
+        if model is None:
+            return 1
+        for i, meta in enumerate(todo, 1):
+            rid = meta["recording_id"]
+            at = f"[file {i} of {len(todo)}]"
+            try:
+                recording = recording_from_meta(meta)
+            except (ProbeError, OSError) as exc:
+                print(f"{at} {rid}: source unavailable ({exc}); skipped")
+                continue
+            rows = embed_recording(recording, int(meta["rotation"]), model)
+            db.save_pictures(rid, spec, rows)
+            print(f"{at} {rid}: {len(rows)} frame(s)")
+    finally:
+        db.close()
+    print("next: videobrowser shorts -o " + str(out) + " (fills the moments' picture features), then train")
+    return 0
+
+
 def exports_cmd(args: argparse.Namespace) -> int:
     from videobrowser import racebox_stage
     from videobrowser.exports import default_jobs, export_horizontals, export_verticals
@@ -543,6 +599,14 @@ def scan_cmd(args: argparse.Namespace) -> int:
         tracker.load()
     print(f"detector: {args.model} on {device}{' (TensorRT)' if getattr(tracker, 'engine', False) else ''}")
 
+    pictures = None
+    if not args.no_pictures:
+        from videobrowser.pictures import DEFAULT_MODEL, load_model
+
+        pictures = load_model(args.picture_model or DEFAULT_MODEL, device)
+        if pictures is not None:
+            print(f"pictures: {pictures.spec} on {device}")
+
     config = ScanConfig(
         out_dir=out,
         fps=args.fps,
@@ -583,7 +647,7 @@ def scan_cmd(args: argparse.Namespace) -> int:
     try:
         for i, recording in enumerate(recordings, 1):
             position = f"[file {i} of {len(recordings)}] "
-            all_events.extend(scan_recording(recording, config, db, tracker, position))
+            all_events.extend(scan_recording(recording, config, db, tracker, position, pictures))
     finally:
         db.close()
 
@@ -803,6 +867,8 @@ def main(argv: list[str] | None = None) -> int:
         return shorts_cmd(args)
     if args.cmd == "facing":
         return facing_cmd(args)
+    if args.cmd == "pictures":
+        return pictures_cmd(args)
     if args.cmd in ("horizontals", "verticals"):
         return exports_cmd(args)
     if args.cmd == "racebox-login":

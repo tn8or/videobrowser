@@ -93,3 +93,8 @@ current PyPI release of each package (October 2026).
 | `tzdata` | Apache-2.0 |
 | `pytest` (dev extra) | MIT |
 | `playwright` (`fetch` extra) | Apache-2.0 |
+| `open_clip_torch` (`pictures` extra) | MIT. Installs `timm`, `huggingface-hub`, `safetensors`, `ftfy` and `regex` (Apache-2.0), `tiktoken` (MIT) and `torchvision` (BSD-3-Clause). |
+
+The `pictures` extra downloads the `ViT-B-16` DataComp-XL CLIP weights
+(`laion/CLIP-ViT-B-16-DataComp.XL-s13B-b90K`, MIT) from Hugging Face on first
+use. They are not part of the repository or the CI image.
