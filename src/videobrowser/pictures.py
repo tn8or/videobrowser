@@ -250,3 +250,34 @@ def _seeked(chapter, rotation: int, max_side: int, sampler: PictureSampler) -> b
             return False
         print(f"pictures: seeking {chapter.path} stopped after {fed} s ({exc})")
     return True
+
+
+def fill_ratings(scan_db, ratings_db) -> int:
+    """Give the moments in the ratings database that have no picture yet
+    their picture features from *scan_db*'s pictures (first piece's
+    recording over the moment's span), the way ``shorts`` does. Moments
+    only ``verticals`` or an older ``shorts`` run registered, or another
+    machine sent, otherwise keep voting without pictures. Returns how many
+    were filled."""
+    from videobrowser.ratings import _now
+
+    have = scan_db.recordings_with_pictures()
+    now = _now()
+    updates = []
+    for row in ratings_db.conn.execute(
+        "SELECT clip_key, date_label, recording_id, t_start, t_end, features FROM clips"
+    ).fetchall():
+        if row["recording_id"] not in have:
+            continue
+        features = json.loads(row["features"] or "{}")
+        if features.get("picture"):
+            continue
+        found = moment_picture(scan_db.pictures_between(row["recording_id"], row["t_start"] - 0.5, row["t_end"] + 0.5))
+        if not found:
+            continue
+        features.update(found)
+        features["day"] = row["date_label"]
+        updates.append((json.dumps(features, sort_keys=True), now, row["clip_key"]))
+    ratings_db.conn.executemany("UPDATE clips SET features = ?, last_seen = ? WHERE clip_key = ?", updates)
+    ratings_db.conn.commit()
+    return len(updates)

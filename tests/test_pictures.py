@@ -187,3 +187,30 @@ def test_embed_recording_seeks_all_intra_files_and_falls_back(monkeypatch):
     monkeypatch.setattr(decode, "FrameDecoder", Whole)
     assert [t for t, _, _ in pictures.embed_recording(recording, 0, Model())] == [100.0]
     assert used == [True]
+
+
+def test_fill_ratings_gives_rated_moments_without_a_picture_theirs(tmp_path):
+    from videobrowser.pictures import fill_ratings
+    from videobrowser.ratings import ClipRecord, RatingsDB
+
+    scan = ScanDB.open(tmp_path / "scan.sqlite")
+    scan.save_pictures("GX1", "fake", [(float(t), np.eye(4)[0], {"look_track": 0.8}) for t in range(30)])
+    ratings = RatingsDB.open(tmp_path / "r.sqlite")
+
+    def rec(rid, t0, features):
+        return ClipRecord("2026-08-01", rid, 600.0, "clip", t0, t0 + 6, 1785571200.0 + t0, features=features)
+
+    bare = ratings.register(rec("GX1", 10.0, {"riders": 2}))
+    has = ratings.register(rec("GX1", 20.0, {"riders": 1, "picture": "kept"}))
+    other = ratings.register(rec("GX2", 10.0, {"riders": 3}))  # no pictures for that recording
+    before = ratings.clip(bare)["last_seen"]
+    assert fill_ratings(scan, ratings) == 1
+    got = json.loads(ratings.clip(bare)["features"])
+    assert got["riders"] == 2 and got["look_track"] == 0.8 and got["day"] == "2026-08-01"
+    assert np.allclose(unpack(got["picture"]), [1, 0, 0, 0])
+    assert ratings.clip(bare)["last_seen"] >= before  # so ratings sync sends it on
+    assert json.loads(ratings.clip(has)["features"])["picture"] == "kept"
+    assert "picture" not in json.loads(ratings.clip(other)["features"])
+    assert fill_ratings(scan, ratings) == 0
+    ratings.close()
+    scan.close()
