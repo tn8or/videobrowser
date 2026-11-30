@@ -14,6 +14,12 @@ up/down votes so far (the score is learned within days), spread across each
 day's score and shown in random order; then the score is re-weighed
 from the votes (``learn.py``) and the next round drawn. Stopping the server re-weighs once more.
 
+"A vs B" shows two moments of one day side by side: ← the left one is
+better, → the right one, ↓ or = they are as good, space skips. The pairs are
+the ones the model is least sure how to order (``draw_pairs``): close
+scores, and pictures unlike any voted moment's. The answers go to the
+ratings database (``ratings.compare``) and train the score with the votes.
+
 Only files the ratings database lists for this machine are served, and only
 by their place in a moment's file list, so the page cannot be used to read
 other files. POSTs must be JSON, which a page on another site cannot send
@@ -58,6 +64,13 @@ DEFAULT_TAGS = (
 # Which files show a moment, best first: a short's pieces show every camera.
 KIND_ORDER = ("short", "vertical", "horizontal")
 ORDERS = ("rounds", "time", "score", "uncertain")
+# A round of A-vs-B pairs, then the score is re-weighed.
+PAIR_ROUND = 10
+# Pairs drawn per moment's neighbours in its day's score order.
+PAIR_REACH = 3
+# How much "unlike anything voted" counts against a close score: a pair whose
+# pictures are new is worth asking about even if the scores are further apart.
+NOVELTY_WEIGHT = 0.5
 # A round: this many unrated moments, drawn at random across the score
 # (one from each equal band of it) and shown in random order. After each
 # round the score is re-weighed (``reweigh``) and the next round drawn with it.
@@ -343,6 +356,95 @@ def draw_round(
     return out
 
 
+def novelty(moments: list[dict]) -> dict[str, float]:
+    """{key: how unlike its picture is to every voted moment's}, 1 minus the
+    highest cosine similarity, for the moments with a picture
+    (``pictures.py``). Empty without voted pictures."""
+    import numpy as np
+
+    from videobrowser.pictures import unit, unpack
+
+    def vec(m: dict):
+        pic = (m.get("features") or {}).get("picture")
+        return unit(unpack(pic)) if pic else None
+
+    voted = [v for m in moments if m["vote"] != 0 and (v := vec(m)) is not None]
+    if not voted:
+        return {}
+    known = np.stack(voted)
+    out = {}
+    for m in moments:
+        v = vec(m)
+        if v is not None and v.shape[0] == known.shape[1]:
+            out[m["key"]] = float(np.clip(1.0 - (known @ v).max(), 0.0, 1.0))
+    return out
+
+
+def compared_pairs(db: RatingsDB) -> set[frozenset]:
+    """The pairs of moments compared so far, either way round."""
+    return {frozenset((r["a"], r["b"])) for r in db.conn.execute("SELECT a, b FROM comparisons")}
+
+
+def draw_pairs(
+    moments: list[dict],
+    compared: set[frozenset] | None = None,
+    size: int = PAIR_ROUND,
+    rng: random.Random | None = None,
+) -> list[dict]:
+    """The next A-vs-B round from *moments* (``list_moments``, rated or
+    not): pairs from one day (the score ranks within days) whose order the
+    model is least sure of. A pair's priority is its score gap less
+    ``NOVELTY_WEIGHT`` times how unlike voted pictures the two look
+    (``novelty``); each moment is in at most one pair, and which one is on
+    the left is random. Left out: pairs already in *compared*, pairs the
+    votes already order (one up, one down), and two moments at the same
+    time of the day (the same seconds, e.g. one recording copied into two
+    folders, or the other camera). Each pair is ``{"a", "b", "gap",
+    "novelty"}``."""
+    rng = rng or random.Random()
+    compared = compared or set()
+    new = novelty(moments)
+    by_day: dict[str, list[dict]] = {}
+    for m in moments:
+        by_day.setdefault(m["day"], []).append(m)
+    candidates = []
+    for ms in by_day.values():
+        ms.sort(key=lambda m: (_score(m), m["key"]))
+        for i, a in enumerate(ms):
+            for b in ms[i + 1 : i + 1 + PAIR_REACH]:
+                keys_a, keys_b = {a["key"], *a.get("also", [])}, {b["key"], *b.get("also", [])}
+                if any(frozenset((x, y)) in compared for x in keys_a for y in keys_b):
+                    continue
+                if a["vote"] * b["vote"] < 0 or _same_time(a, b):
+                    continue
+                gap = abs(_score(a) - _score(b))
+                nov = (new.get(a["key"], 0.0) + new.get(b["key"], 0.0)) / 2
+                candidates.append((gap - NOVELTY_WEIGHT * nov + rng.uniform(0, 0.01), gap, nov, a, b))
+    candidates.sort(key=lambda c: c[0])
+    used: set[str] = set()
+    out = []
+    for _, gap, nov, a, b in candidates:
+        if a["key"] in used or b["key"] in used:
+            continue
+        used.update((a["key"], b["key"]))
+        if rng.random() < 0.5:
+            a, b = b, a
+        out.append({"a": a, "b": b, "gap": round(gap, 3), "novelty": round(nov, 3)})
+        if len(out) >= size:
+            break
+    rng.shuffle(out)
+    return out
+
+
+def _same_time(a: dict, b: dict) -> bool:
+    """Whether *a* and *b* overlap on the day's clock."""
+    if a.get("utc_start") is None or b.get("utc_start") is None:
+        return False
+    a_end = a["utc_start"] + (a.get("t_end", 0.0) - a.get("t_start", 0.0))
+    b_end = b["utc_start"] + (b.get("t_end", 0.0) - b.get("t_start", 0.0))
+    return min(a_end, b_end) > max(a["utc_start"], b["utc_start"])
+
+
 def reweigh(db: RatingsDB) -> str:
     """Re-weigh the score from the votes so far (``learn.train``), between
     rounds; returns what was done."""
@@ -354,7 +456,13 @@ def reweigh(db: RatingsDB) -> str:
     kind = "unseen days" if result.get("cv_by") == "day" else "random votes, too few days to tell"
     auc = f", AUC {result['cv_auc']:.2f} on {kind}" if result.get("cv_auc") is not None else ""
     return (
-        f"model v{result['version']} from {result['n']} votes ({result['up']} up, {result['down']} down{auc}); "
+        f"model v{result['version']} from {result['n']} votes ({result['up']} up, {result['down']} down{auc})"
+        + (f" and {result['pairs']} A-vs-B pair(s)" if result.get("pairs") else "")
+        + (
+            f", {result['cv_pair_accuracy']:.0%} of {result['cv_pairs']} held-out pairs in the right order"
+            if result.get("cv_pairs") else ""
+        )
+        + "; "
         f"counts {blend_weight(result['n'], result):.0%} against the hand-tuned score"
     )
 
@@ -465,6 +573,13 @@ class _Handler(BaseHTTPRequestHandler):
                     self._send_json(facets(db, self.tags))
                 finally:
                     db.close()
+            elif url.path == "/api/pairs":
+                db = self._db()
+                try:
+                    found = list_moments(db, day=q.get("day") or None, theme=q.get("theme") or None, under=self.under)
+                    self._send_json(draw_pairs(found, compared_pairs(db)))
+                finally:
+                    db.close()
             elif url.path == "/api/moments":
                 db = self._db()
                 try:
@@ -507,7 +622,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.FORBIDDEN)
             return
         route = urlparse(self.path).path
-        if route not in ("/api/vote", "/api/reweigh"):
+        if route not in ("/api/vote", "/api/reweigh", "/api/compare"):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         if not (self.headers.get("Content-Type") or "").startswith("application/json"):
@@ -522,6 +637,9 @@ class _Handler(BaseHTTPRequestHandler):
             finally:
                 db.close()
             return
+        if route == "/api/compare":
+            self._compare()
+            return
         try:
             length = min(int(self.headers.get("Content-Length") or 0), 65536)
             data = json.loads(self.rfile.read(length) or b"{}")
@@ -534,6 +652,27 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             keys = db.vote(key, vote, tags, also=same_footage_keys(db, key, self.under))
             self._send_json({"ok": True, "keys": keys, "stats": db.stats()})
+        except KeyError:
+            self._send_json({"error": "no such moment"}, HTTPStatus.NOT_FOUND)
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+        except sqlite3.Error as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        finally:
+            db.close()
+
+    def _compare(self) -> None:
+        try:
+            length = min(int(self.headers.get("Content-Length") or 0), 65536)
+            data = json.loads(self.rfile.read(length) or b"{}")
+            a, b, result = str(data["a"]), str(data["b"]), int(data["result"])
+        except (ValueError, KeyError, TypeError):
+            self._send_json({"error": "need a, b and result"}, HTTPStatus.BAD_REQUEST)
+            return
+        db = self._db()
+        try:
+            db.compare(a, b, result)
+            self._send_json({"ok": True, "stats": db.stats()})
         except KeyError:
             self._send_json({"error": "no such moment"}, HTTPStatus.NOT_FOUND)
         except ValueError as exc:
@@ -678,6 +817,12 @@ kbd{background:#000;border:1px solid var(--line);border-radius:4px;padding:0 4px
 #empty,#roundend{padding:40px;text-align:center;color:var(--dim)}
 #roundend button{font-size:18px;padding:10px 16px}
 .bucket{border-radius:4px;padding:1px 6px;font-size:12px;color:#111;background:var(--accent)}
+.side{flex:1;display:flex;flex-direction:column;align-items:center;gap:6px;min-width:0}
+.side video{max-width:100%}
+.side .lab{font-size:15px}
+#pairbtns{display:none}
+body.pairs #pairbtns{display:flex}
+body.pairs #votebtns,body.pairs #navbtns,body.pairs #tags{display:none}
 </style>
 <header>
   <h1>Rate moments</h1>
@@ -688,6 +833,7 @@ kbd{background:#000;border:1px solid var(--line);border-radius:4px;padding:0 4px
     <option value="time">Time order</option>
     <option value="score">Best score first</option>
     <option value="uncertain">Most uncertain first</option>
+    <option value="pairs">A vs B: which is better (pairs the model is least sure of)</option>
   </select>
   <label><input type="checkbox" id="unrated" checked> Unrated only</label>
   <span id="stats"></span>
@@ -699,11 +845,16 @@ kbd{background:#000;border:1px solid var(--line);border-radius:4px;padding:0 4px
   <aside>
     <div><b id="title"></b> <span class="dim" id="pos"></span></div>
     <div class="dim" id="sub"></div>
-    <div class="big">
+    <div class="big" id="pairbtns">
+      <button id="pickA" title="Left is better (←)">← Left</button>
+      <button id="pickEq" title="As good (↓ or =)">= Equal</button>
+      <button id="pickB" title="Right is better (→)">Right →</button>
+    </div>
+    <div class="big" id="votebtns">
       <button id="down" title="Down (↓ or J)">👎 Down</button>
       <button id="up" title="Up (↑ or K)">👍 Up</button>
     </div>
-    <div class="big">
+    <div class="big" id="navbtns">
       <button id="prev" title="Back (←)">← Back</button>
       <button id="next" title="Next (→ or space)">Next →</button>
     </div>
@@ -711,14 +862,16 @@ kbd{background:#000;border:1px solid var(--line);border-radius:4px;padding:0 4px
     <div class="dim">Why it was picked</div>
     <ul id="why"></ul>
     <p class="dim"><kbd>↑</kbd>/<kbd>K</kbd> up · <kbd>↓</kbd>/<kbd>J</kbd> down · <kbd>0</kbd> clear ·
-      <kbd>→</kbd>/<kbd>space</kbd> next · <kbd>←</kbd> back · <kbd>1</kbd>-<kbd>9</kbd> tags</p>
+      <kbd>→</kbd>/<kbd>space</kbd> next · <kbd>←</kbd> back · <kbd>1</kbd>-<kbd>9</kbd> tags<br>
+      A vs B: <kbd>←</kbd> left better · <kbd>→</kbd> right better · <kbd>↓</kbd>/<kbd>=</kbd> equal · <kbd>space</kbd> skip</p>
     <p class="dim" id="session"></p>
   </aside>
 </main>
 <script>
 const $ = id => document.getElementById(id);
 let list = [], i = 0, tags = [], sessionVotes = 0, round = 0;
-const rounds = () => $('order').value === 'rounds';
+const rounds = () => $('order').value === 'rounds' || pairMode();
+const pairMode = () => $('order').value === 'pairs';
 
 async function getJSON(url) { const r = await fetch(url); return r.json(); }
 
@@ -734,13 +887,21 @@ async function init() {
   $('next').onclick = () => go(1);
   $('prev').onclick = () => go(-1);
   $('again').onclick = nextRound;
+  $('pickA').onclick = () => pick(1);
+  $('pickB').onclick = () => pick(-1);
+  $('pickEq').onclick = () => pick(0);
   await load();
 }
 
+let loading = 0;
 async function load() {
   const p = new URLSearchParams({day: $('day').value, theme: $('theme').value,
     order: $('order').value, unrated: $('unrated').checked ? '1' : ''});
-  list = await getJSON('/api/moments?' + p);
+  const mine = ++loading;
+  document.body.classList.toggle('pairs', pairMode());
+  const got = await getJSON((pairMode() ? '/api/pairs?' : '/api/moments?') + p);
+  if (mine !== loading) return;  // the choice changed while this one loaded
+  list = got;
   i = 0;
   $('unrated').disabled = rounds();
   $('roundend').hidden = true;
@@ -764,7 +925,54 @@ function endOfRound() {
 }
 
 function showStats(s) {
-  $('stats').textContent = `${s.moments} moments · ${s.up} up · ${s.down} down`;
+  $('stats').textContent = `${s.moments} moments · ${s.up} up · ${s.down} down` +
+    (s.pairs ? ` · ${s.pairs} pairs` : '');
+}
+
+// A vs B: one video per side (the moment's first file), the right one muted.
+function showPair() {
+  cancelAnimationFrame(syncRaf);
+  const box = $('videos');
+  box.innerHTML = '';
+  box.classList.remove('many');
+  $('empty').hidden = list.length > 0;
+  $('why').innerHTML = '';
+  if (!list.length) { $('title').textContent = ''; $('pos').textContent = ''; $('sub').textContent = ''; return; }
+  const p = list[i];
+  [['a', '← left'], ['b', 'right →']].forEach(([side, label], k) => {
+    const m = p[side], col = document.createElement('div');
+    col.className = 'side';
+    const lab = document.createElement('div');
+    lab.className = 'lab';
+    const score = m.model_score != null ? ` · model ${(m.model_score * 100).toFixed(0)}%` : '';
+    lab.textContent = `${label}: ${(m.themes || [m.theme]).join(' + ')}${score}`;
+    const v = document.createElement('video');
+    v.src = `/file/${m.key}/${m.files[0].n}`; v.autoplay = true; v.loop = true; v.muted = k === 1;
+    v.controls = true; v.playsInline = true; v.title = m.files[0].name;
+    col.append(lab, v);
+    box.appendChild(col);
+    v.play().catch(() => { v.muted = true; v.play().catch(() => {}); });
+    const li = document.createElement('li');
+    li.textContent = `${label}: ${m.day} · ${m.recording} @ ${m.t_start.toFixed(0)} s` +
+      (m.why.length ? ` · ${m.why.join('; ')}` : '');
+    $('why').appendChild(li);
+  });
+  $('title').textContent = 'Which is better?';
+  $('pos').textContent = `round ${round}: ${i + 1} of ${list.length}`;
+  $('sub').textContent = `score gap ${(p.gap * 100).toFixed(0)} points` +
+    (p.novelty ? ` · unlike voted pictures ${(p.novelty * 100).toFixed(0)}%` : '');
+}
+
+async function pick(result) {
+  if (!pairMode() || !list.length || !$('roundend').hidden) return;
+  const p = list[i];
+  const r = await fetch('/api/compare', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({a: p.a.key, b: p.b.key, result})});
+  const data = await r.json();
+  if (data.stats) showStats(data.stats);
+  sessionVotes++;
+  $('session').textContent = `${sessionVotes} answer(s) this session`;
+  go(1);
 }
 
 // A moment's cameras filmed the same seconds from different sides (an
@@ -814,6 +1022,7 @@ function syncPlay(videos, starts) {
 }
 
 function show() {
+  if (pairMode()) { showPair(); return; }
   cancelAnimationFrame(syncRaf);
   const box = $('videos');
   box.innerHTML = '';
@@ -922,6 +1131,15 @@ document.addEventListener('keydown', e => {
   if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT' || e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key;
   if (!$('roundend').hidden && (k === 'Enter' || k === 'ArrowRight' || k === ' ')) { e.preventDefault(); nextRound(); return; }
+  if (pairMode()) {
+    if (k === 'ArrowLeft') pick(1);
+    else if (k === 'ArrowRight') pick(-1);
+    else if (k === 'ArrowDown' || k === '=') pick(0);
+    else if (k === ' ') go(1);
+    else return;
+    e.preventDefault();
+    return;
+  }
   if (k === 'ArrowUp' || k === 'k') vote(1);
   else if (k === 'ArrowDown' || k === 'j') vote(-1);
   else if (k === '0' && list.length) { list[i].vote = 0; save(list[i]).then(show); }

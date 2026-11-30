@@ -18,6 +18,13 @@ voted on there is no honest estimate and the model counts 0%.
 Votes a moment only got from another one (the same footage in another
 output, or a rescan's predecessor) are left out of training, so one piece of
 footage counts once. A "great" tag counts the vote twice.
+
+A-vs-B comparisons from the rating page's pair mode (``ratings.compare``)
+train the same weights: a Bradley-Terry term, P(a beats b) = sigmoid(score
+a - score b) on the model's log-odds, is added to the logistic loss, each
+comparison weighing ``PAIR_WEIGHT`` of a vote; "equal" pulls the two
+together. The held-out check also reports how many held-out comparisons
+the model orders right (``cv_pair_accuracy``).
 """
 
 from __future__ import annotations
@@ -41,6 +48,8 @@ FOLDS = 5
 MIN_DAYS = 3
 AUC_FLOOR = 0.5
 AUC_FULL = 0.8
+# One A-vs-B comparison counts this much of an up/down vote in the loss.
+PAIR_WEIGHT = 1.0
 # A reason given with a down vote counts for more than a bare thumb.
 TAG_WEIGHT = {"great": 2.0, "paddock": 2.0, "boring": 1.5, "bad picture": 1.5, "crash seen": 2.0}
 # What the model sees. Chosen by a rule fixed beforehand, not by trying
@@ -136,17 +145,36 @@ def _sigmoid(z: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-np.clip(z, -30, 30)))
 
 
-def _fit(x: np.ndarray, y: np.ndarray, w: np.ndarray, l2: float = L2) -> tuple[np.ndarray, float]:
-    """Logistic regression by gradient descent; *x* standardized."""
+@dataclass
+class Pairs:
+    """Comparisons for ``_fit``: standardized inputs of each a and b,
+    target P(a better) (1, 0 or 0.5 for equal) and weight."""
+
+    xa: np.ndarray
+    xb: np.ndarray
+    t: np.ndarray
+    w: np.ndarray
+
+
+def _fit(
+    x: np.ndarray, y: np.ndarray, w: np.ndarray, l2: float = L2, pairs: Pairs | None = None
+) -> tuple[np.ndarray, float]:
+    """Logistic regression by gradient descent; *x* standardized. With
+    *pairs*, a Bradley-Terry loss on score differences is added (the bias
+    cancels out of it)."""
     n, d = x.shape
     coef = np.zeros(d)
     bias = 0.0
-    total = w.sum()
+    diff = pairs.xa - pairs.xb if pairs is not None and len(pairs.t) else None
+    total = w.sum() + (pairs.w.sum() if diff is not None else 0.0)
     lr = 0.5
     for _ in range(STEPS):
         p = _sigmoid(x @ coef + bias)
         err = (p - y) * w
-        coef -= lr * (x.T @ err / total + l2 * coef / total)
+        grad = x.T @ err
+        if diff is not None:
+            grad = grad + diff.T @ ((_sigmoid(diff @ coef) - pairs.t) * pairs.w)
+        coef -= lr * (grad / total + l2 * coef / total)
         bias -= lr * err.sum() / total
     return coef, bias
 
@@ -255,12 +283,16 @@ class Model:
     std: np.ndarray
     refs: Refs | None = None
 
-    def predict(self, features: dict) -> float:
+    def standardized(self, features: dict) -> np.ndarray:
+        """The moment's inputs as the weights see them."""
         vec = inputs(features, self.refs)
         # A number the moment lacks (no GPS, say) counts as an average one, not
         # as 0, which would make "no GPS" look like a very slow bike.
         x = np.array([vec.get(n, self.mean[i] if n in _NUMERIC else 0.0) for i, n in enumerate(self.names)])
-        return float(_sigmoid(np.array([((x - self.mean) / self.std) @ self.coef + self.bias]))[0])
+        return (x - self.mean) / self.std
+
+    def predict(self, features: dict) -> float:
+        return float(_sigmoid(np.array([self.standardized(features) @ self.coef + self.bias]))[0])
 
     def to_json(self) -> dict:
         out = {
@@ -304,7 +336,39 @@ def training_set(db: RatingsDB) -> tuple[list[dict], np.ndarray, np.ndarray, lis
     return feats, np.array(labels), np.array(weights), days
 
 
-def fit(feats: list[dict], y: np.ndarray, w: np.ndarray | None = None) -> Model:
+@dataclass
+class Comparison:
+    """One A-vs-B comparison: the two moments' feature snapshots and days,
+    and the result (1: a better, -1: b better, 0: equal)."""
+
+    a: dict
+    b: dict
+    result: int
+    days: tuple[str, str]
+
+    @property
+    def target(self) -> float:
+        return {1: 1.0, -1: 0.0}.get(self.result, 0.5)
+
+
+def comparison_set(db: RatingsDB) -> list[Comparison]:
+    """Every comparison of two known moments (``ratings.compare``)."""
+    rows = db.conn.execute(
+        """
+        SELECT ca.features AS fa, cb.features AS fb, ca.date_label AS da, cb.date_label AS dbb, x.result
+        FROM comparisons x JOIN clips ca ON ca.clip_key = x.a JOIN clips cb ON cb.clip_key = x.b
+        ORDER BY x.compared_at, x.id
+        """
+    ).fetchall()
+    return [
+        Comparison(json.loads(r["fa"] or "{}"), json.loads(r["fb"] or "{}"), int(r["result"]), (r["da"], r["dbb"]))
+        for r in rows
+    ]
+
+
+def fit(
+    feats: list[dict], y: np.ndarray, w: np.ndarray | None = None, pairs: list[Comparison] | None = None
+) -> Model:
     w = np.ones(len(y)) if w is None else w
     refs = Refs.build(feats, y, w)
     # Each voted moment's own looks_liked comes from other days' votes, as
@@ -334,8 +398,17 @@ def fit(feats: list[dict], y: np.ndarray, w: np.ndarray | None = None) -> Model:
     else:
         mean, std = np.zeros(len(names)), np.ones(len(names))
     std = np.where(std > 1e-9, std, 1.0)
-    coef, bias = _fit((x - mean) / std, y, w)
-    return Model(names, coef, bias, mean, std, refs)
+    model = Model(names, np.zeros(len(names)), 0.0, mean, std, refs)
+    data = None
+    if pairs:
+        data = Pairs(
+            np.array([model.standardized(c.a) for c in pairs]).reshape(len(pairs), len(names)),
+            np.array([model.standardized(c.b) for c in pairs]).reshape(len(pairs), len(names)),
+            np.array([c.target for c in pairs]),
+            np.full(len(pairs), PAIR_WEIGHT),
+        )
+    model.coef, model.bias = _fit((x - mean) / std, y, w, pairs=data)
+    return model
 
 
 def _day_folds(days: list[str], folds: int) -> list[np.ndarray]:
@@ -351,13 +424,22 @@ def _day_folds(days: list[str], folds: int) -> list[np.ndarray]:
 
 
 def cross_validate(
-    feats: list[dict], y: np.ndarray, w: np.ndarray, days: list[str] | None = None, folds: int = FOLDS
+    feats: list[dict],
+    y: np.ndarray,
+    w: np.ndarray,
+    days: list[str] | None = None,
+    folds: int = FOLDS,
+    pairs: list[Comparison] | None = None,
 ) -> dict:
     """Accuracy and AUC on held-out votes, None when too few. With *days*
     (and at least ``MIN_DAYS`` of them) whole days are held out, so the model
     is tested on days it has not seen (``cv_by`` "day"); otherwise random
-    folds (``cv_by`` "random"), which flatter it."""
+    folds (``cv_by`` "random"), which flatter it. *pairs* train each fold
+    when neither moment lies on a held-out day; with whole days held out,
+    the comparisons on held-out days give ``cv_pair_accuracy`` (equal ones
+    left out)."""
     n = len(y)
+    pairs = pairs or []
     by_day = days is not None and len(set(days)) >= MIN_DAYS
     meta = {"cv_by": "day" if by_day else "random"}
     if n < folds * 2 or len(set(y.tolist())) < 2:
@@ -368,21 +450,34 @@ def cross_validate(
         order = np.random.default_rng(0).permutation(n)
         tests = [order[k::folds] for k in range(folds)]
     preds = np.full(n, np.nan)
+    right = judged = 0
     for test in tests:
         train = np.setdiff1d(np.arange(n), test)
         if len(set(y[train].tolist())) < 2:
             continue
-        model = fit([feats[i] for i in train], y[train], w[train])
+        held = {days[i] for i in test} if by_day else set()
+        model = fit(
+            [feats[i] for i in train], y[train], w[train],
+            [c for c in pairs if not held & set(c.days)] if by_day else pairs,
+        )
         preds[test] = [model.predict(feats[i]) for i in test]
+        for c in pairs:
+            if by_day and c.result and set(c.days) <= held:
+                judged += 1
+                right += (model.predict(c.a) > model.predict(c.b)) == (c.result > 0)
     ok = ~np.isnan(preds)
     if not ok.any():
         return {"cv_accuracy": None, "cv_auc": None, **meta}
     auc = _within_day_auc(y[ok], preds[ok], np.array(days)[ok]) if by_day else _auc(y[ok], preds[ok])
-    return {
+    out = {
         "cv_accuracy": round(float(((preds[ok] >= 0.5) == (y[ok] == 1)).mean()), 3),
         "cv_auc": None if auc is None else round(auc, 3),
         **meta,
     }
+    if judged:
+        out["cv_pair_accuracy"] = round(right / judged, 3)
+        out["cv_pairs"] = judged
+    return out
 
 
 def train(db: RatingsDB) -> dict | None:
@@ -392,8 +487,12 @@ def train(db: RatingsDB) -> dict | None:
     feats, y, w, days = training_set(db)
     if len(y) < MIN_VOTES or len(set(y.tolist())) < 2:
         return None
-    model = fit(feats, y, w)
-    metrics = {"n": int(len(y)), "up": int(y.sum()), "down": int(len(y) - y.sum()), **cross_validate(feats, y, w, days)}
+    pairs = comparison_set(db)
+    model = fit(feats, y, w, pairs)
+    metrics = {
+        "n": int(len(y)), "up": int(y.sum()), "down": int(len(y) - y.sum()), "pairs": len(pairs),
+        **cross_validate(feats, y, w, days, pairs=pairs),
+    }
     cur = db.conn.execute(
         "INSERT INTO models(trained_at, n_votes, weights, metrics) VALUES (?, ?, ?, ?)",
         (datetime.now(timezone.utc).isoformat(timespec="seconds"), int(len(y)),

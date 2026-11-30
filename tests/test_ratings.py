@@ -72,9 +72,9 @@ def test_vote_latest_counts_and_rejects_nonsense(tmp_path):
     db.vote(key, -1, ["boring", "boring"])
     latest = db.latest_vote(key)
     assert latest["vote"] == -1 and json.loads(latest["tags"]) == ["boring"]
-    assert db.stats() == {"moments": 1, "up": 0, "down": 1}
+    assert db.stats() == {"moments": 1, "up": 0, "down": 1, "pairs": 0}
     db.vote(key, 0)
-    assert db.stats() == {"moments": 1, "up": 0, "down": 0}
+    assert db.stats() == {"moments": 1, "up": 0, "down": 0, "pairs": 0}
     for bad in (2, "up"):
         try:
             db.vote(key, bad)
@@ -217,4 +217,21 @@ def test_tag_by_theme_counts_tagged_against_rated(tmp_path):
     assert db.tag_by_theme(WRONG_THEME) == {"overtake": (1, 2), "duel": (0, 1)}
     db.vote(a, 1, [WRONG_THEME, "paddock"], spread=False)
     assert db.tag_by_theme(WRONG_THEME, without="paddock")["overtake"] == (0, 2)
+    db.close()
+
+
+def test_compare_stores_pairs_and_rejects_nonsense(tmp_path):
+    import pytest
+
+    db = RatingsDB.open(tmp_path / "r.sqlite")
+    a, b = db.register(_record()), db.register(_record(100.0, 108.0))
+    db.compare(a, b, -1)
+    assert [(r["a"], r["b"], r["result"]) for r in db.comparisons()] == [(a, b, -1)]
+    assert db.stats()["pairs"] == 1
+    with pytest.raises(ValueError):
+        db.compare(a, b, 2)
+    with pytest.raises(ValueError):
+        db.compare(a, a, 1)
+    with pytest.raises(KeyError):
+        db.compare(a, "nope", 1)
     db.close()

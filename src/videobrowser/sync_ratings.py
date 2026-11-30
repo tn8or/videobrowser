@@ -8,7 +8,8 @@ files into its own database:
 
 - a ``clip`` line per moment this machine registered (no file paths: those
   differ per machine),
-- a ``vote`` line per vote cast (or spread) here.
+- a ``vote`` line per vote cast (or spread) here,
+- a ``compare`` line per A-vs-B comparison made here (the page's pair mode).
 
 Files are only ever appended to, so Dropbox never has two writers of one
 file. Each machine remembers how far it has read every other file (and
@@ -68,8 +69,8 @@ class SyncResult:
 
     def __str__(self) -> str:
         return (
-            f"sent {self.sent_clips} moment(s) and {self.sent_votes} vote(s); "
-            f"got {self.got_clips} moment(s) and {self.got_votes} vote(s) from {self.files} other machine(s)"
+            f"sent {self.sent_clips} moment(s) and {self.sent_votes} vote(s) or comparison(s); "
+            f"got {self.got_clips} moment(s) and {self.got_votes} vote(s) or comparison(s) from {self.files} other machine(s)"
         )
 
 
@@ -101,7 +102,11 @@ def _send(db: RatingsDB, folder: Path) -> tuple[int, int]:
     votes = db.conn.execute(
         "SELECT * FROM votes WHERE id > ? AND machine_id = ? ORDER BY id", (last_vote, db.machine_id)
     ).fetchall()
-    if not clips and not votes:
+    last_compare = int(_meta(db, "sync_sent_compare", "0") or 0)
+    compares = db.conn.execute(
+        "SELECT * FROM comparisons WHERE id > ? AND machine_id = ? ORDER BY id", (last_compare, db.machine_id)
+    ).fetchall()
+    if not clips and not votes and not compares:
         return 0, 0
     lines = [json.dumps({"type": "clip", **{f: c[f] for f in CLIP_FIELDS}}, ensure_ascii=False) for c in clips]
     lines += [
@@ -112,6 +117,14 @@ def _send(db: RatingsDB, folder: Path) -> tuple[int, int]:
         )
         for v in votes
     ]
+    lines += [
+        json.dumps(
+            {"type": "compare", "a": c["a"], "b": c["b"], "result": c["result"],
+             "machine_id": c["machine_id"], "compared_at": c["compared_at"]},
+            ensure_ascii=False,
+        )
+        for c in compares
+    ]
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / f"{db.machine_id}.jsonl").open("a", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
@@ -121,8 +134,10 @@ def _send(db: RatingsDB, folder: Path) -> tuple[int, int]:
         _set_meta(db, "sync_sent_seen", max(c["last_seen"] for c in clips))
     if votes:
         _set_meta(db, "sync_sent_vote", str(max(v["id"] for v in votes)))
+    if compares:
+        _set_meta(db, "sync_sent_compare", str(max(c["id"] for c in compares)))
     db.conn.commit()
-    return len(clips), len(votes)
+    return len(clips), len(votes) + len(compares)
 
 
 def _receive(db: RatingsDB, path: Path) -> tuple[int, int]:
@@ -170,6 +185,21 @@ def _receive(db: RatingsDB, path: Path) -> tuple[int, int]:
                 "INSERT INTO votes(clip_key, vote, tags, machine_id, voted_at, inherited_from) VALUES (?, ?, ?, ?, ?, ?)",
                 (item["clip_key"], item["vote"], item.get("tags") or "[]", item.get("machine_id") or "?",
                  item["voted_at"], item.get("inherited_from")),
+            )
+            votes += 1
+        elif item.get("type") == "compare":
+            a, b, result, at = item.get("a"), item.get("b"), item.get("result"), item.get("compared_at")
+            if result not in (-1, 0, 1) or not a or not b or a == b or not at:
+                continue
+            seen = db.conn.execute(
+                "SELECT 1 FROM comparisons WHERE a = ? AND b = ? AND machine_id = ? AND compared_at = ?",
+                (a, b, item.get("machine_id"), at),
+            ).fetchone()
+            if seen:
+                continue
+            db.conn.execute(
+                "INSERT INTO comparisons(a, b, result, machine_id, compared_at) VALUES (?, ?, ?, ?, ?)",
+                (a, b, result, item.get("machine_id") or "?", at),
             )
             votes += 1
     _set_meta(db, key, str(offset + end))

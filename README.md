@@ -538,6 +538,20 @@ exists, the hand-tuned score draws the rounds). The order menu also offers
 time order, best score first and most uncertain first. `--host 0.0.0.0`
 opens it to other devices on the network (a phone on the same Wi-Fi).
 
+**A vs B.** The order menu's "A vs B" shows two moments of one day side by
+side: `←` the left one is better, `→` the right one, `↓` or `=` as good,
+space skips. An up/down vote says nothing about which of two good moments
+is better; this does. The pairs are the ones the model is least sure how to
+order: close scores, and pictures unlike any voted moment's (the moments'
+mean picture vectors, after `videobrowser pictures`). Pairs the votes
+already order (one up, one down), the same seconds twice and pairs already
+answered are not asked. Rounds are 10 pairs, then the score is re-weighed.
+The answers are stored in the ratings database (`comparisons`), travel with
+`ratings sync` like the votes, and train the score with them: a
+Bradley-Terry term on the score difference is added to the logistic loss,
+one comparison weighing as much as a vote. `train` reports how many
+held-out comparisons on unseen days it orders right.
+
 ### Learned score
 
 ```bash
