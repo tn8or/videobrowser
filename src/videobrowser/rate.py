@@ -529,6 +529,8 @@ class _Handler(BaseHTTPRequestHandler):
     tags: list[str] = list(DEFAULT_TAGS)
     under: Path | None = None
     local_only = True
+    # A-vs-B pairs skipped with space while this server runs: not asked again.
+    skipped: set[frozenset] = set()
 
     def log_message(self, fmt, *args):  # keep the terminal quiet
         pass
@@ -577,7 +579,7 @@ class _Handler(BaseHTTPRequestHandler):
                 db = self._db()
                 try:
                     found = list_moments(db, day=q.get("day") or None, theme=q.get("theme") or None, under=self.under)
-                    self._send_json(draw_pairs(found, compared_pairs(db)))
+                    self._send_json(draw_pairs(found, compared_pairs(db) | self.skipped))
                 finally:
                     db.close()
             elif url.path == "/api/moments":
@@ -622,7 +624,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.FORBIDDEN)
             return
         route = urlparse(self.path).path
-        if route not in ("/api/vote", "/api/reweigh", "/api/compare"):
+        if route not in ("/api/vote", "/api/reweigh", "/api/compare", "/api/skip"):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         if not (self.headers.get("Content-Type") or "").startswith("application/json"):
@@ -639,6 +641,16 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if route == "/api/compare":
             self._compare()
+            return
+        if route == "/api/skip":
+            try:
+                length = min(int(self.headers.get("Content-Length") or 0), 65536)
+                data = json.loads(self.rfile.read(length) or b"{}")
+                self.skipped.add(frozenset((str(data["a"]), str(data["b"]))))
+            except (ValueError, KeyError, TypeError):
+                self._send_json({"error": "need a and b"}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True})
             return
         try:
             length = min(int(self.headers.get("Content-Length") or 0), 65536)
@@ -742,6 +754,7 @@ def make_server(
             "tags": list(dict.fromkeys([*DEFAULT_TAGS, *(tags or [])])),
             "under": under,
             "local_only": host in ("127.0.0.1", "localhost", "::1"),
+            "skipped": set(),
         },
     )
     RatingsDB.open(db_path).close()  # create the file before the first request
@@ -975,6 +988,15 @@ async function pick(result) {
   go(1);
 }
 
+// Space: next pair; the server leaves this one out of later rounds.
+async function skipPair() {
+  if (!pairMode() || !list.length || !$('roundend').hidden) return;
+  const p = list[i];
+  await fetch('/api/skip', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({a: p.a.key, b: p.b.key})});
+  go(1);
+}
+
 // A moment's cameras filmed the same seconds from different sides (an
 // overtake: the rear camera sees the rider come, the front one sees them go).
 // With each file's start on the day clock they play in step on one clock that
@@ -1135,7 +1157,7 @@ document.addEventListener('keydown', e => {
     if (k === 'ArrowLeft') pick(1);
     else if (k === 'ArrowRight') pick(-1);
     else if (k === 'ArrowDown' || k === '=') pick(0);
-    else if (k === ' ') go(1);
+    else if (k === ' ') skipPair();
     else return;
     e.preventDefault();
     return;

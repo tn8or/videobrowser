@@ -544,7 +544,8 @@ space skips. An up/down vote says nothing about which of two good moments
 is better; this does. The pairs are the ones the model is least sure how to
 order: close scores, and pictures unlike any voted moment's (the moments'
 mean picture vectors, after `videobrowser pictures`). Pairs the votes
-already order (one up, one down), the same seconds twice and pairs already
+already order (one up, one down), the same seconds twice, pairs skipped while
+the page runs and pairs already
 answered are not asked. Rounds are 10 pairs, then the score is re-weighed.
 The answers are stored in the ratings database (`comparisons`), travel with
 `ratings sync` like the votes, and train the score with them: a

@@ -519,3 +519,16 @@ def test_server_pairs_and_compare(server):
             _post(base + "/api/compare", data)
         assert err.value.code == code
     assert b'value="pairs"' in _get(base + "/")[2]
+
+
+def test_a_skipped_pair_is_not_asked_again_while_the_server_runs(server):
+    base, keys = server
+    pair = json.loads(_get(base + "/api/pairs")[2])[0]
+    assert _post(base + "/api/skip", {"a": pair["a"]["key"], "b": pair["b"]["key"]})["ok"]
+    assert json.loads(_get(base + "/api/pairs")[2]) == []
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _post(base + "/api/skip", {"a": "x"})
+    assert err.value.code == 400
+    db = RatingsDB.open(Path(os.environ["VIDEOBROWSER_RATINGS"]))
+    assert db.stats()["pairs"] == 0  # a skip is not an answer
+    db.close()
