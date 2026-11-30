@@ -31,6 +31,9 @@ import numpy as np
 DEFAULT_MODEL = "ViT-B-16:datacomp_xl_s13b_b90k"
 EVERY_S = 1.0
 BATCH = 32
+# Read only the keyframes when they are at most this far apart: a frame up
+# to this much off its second looks the same, and it halves what is read.
+KEYFRAME_GAP_S = 1.5
 # CLIP's own temperature for zero-shot classification.
 LOGIT_SCALE = 100.0
 
@@ -208,11 +211,15 @@ def moment_picture(rows: list[tuple[float, bytes | np.ndarray, str | dict]]) -> 
 def embed_recording(recording, rotation: int, model, max_side: int = 448) -> list[tuple[float, np.ndarray, dict]]:
     """Pictures rows for a whole recording, decoded at one frame a second
     (``videobrowser pictures``, for scans made before pictures existed)."""
-    from videobrowser.decode import FrameDecoder
+    from videobrowser.decode import FrameDecoder, keyframe_gap
 
     sampler = PictureSampler(model)
     for chapter in recording.chapters:
-        with FrameDecoder(chapter.path, chapter.info, fps=1.0 / EVERY_S, max_side=max_side, rotation=rotation) as dec:
+        gap = keyframe_gap(chapter.path)
+        keyframes = gap is not None and gap <= KEYFRAME_GAP_S
+        with FrameDecoder(
+            chapter.path, chapter.info, fps=1.0 / EVERY_S, max_side=max_side, rotation=rotation, keyframes=keyframes
+        ) as dec:
             for frame in dec.frames():
                 sampler.add(chapter.offset + frame.t, frame.image)
     return sampler.finish()

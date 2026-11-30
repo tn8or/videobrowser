@@ -173,6 +173,36 @@ def _split(raw: bytes, width: int, height: int) -> list[np.ndarray]:
     ]
 
 
+def keyframe_gap(path: Path, seconds: float = 6.0) -> float | None:
+    """Longest gap (s) between keyframes in the first *seconds* of *path*,
+    None if it cannot be read. GoPros put one about every second, so a
+    one-frame-a-second pass can read only those: the decoder then skips the
+    other frames' bytes, about half the file, which counts on a NAS."""
+    try:
+        out = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "packet=pts_time,flags",
+                "-read_intervals", f"%+{seconds:g}", "-of", "csv=p=0", str(path),
+            ],
+            capture_output=True, text=True, timeout=60,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    times = []
+    for line in out.splitlines():
+        pts, _, flags = line.partition(",")
+        if "K" in flags:
+            try:
+                times.append(float(pts))
+            except ValueError:
+                continue
+    times.sort()
+    if len(times) < 2:
+        return None
+    return max(b - a for a, b in zip(times, times[1:]))
+
+
 @dataclass
 class Frame:
     t: float
@@ -191,9 +221,12 @@ class FrameDecoder:
         rotation: int = 0,
         max_seconds: float | None = None,
         start: float = 0.0,
+        keyframes: bool = False,
     ) -> None:
-        """*start* (s) seeks first; frame times then count from it."""
+        """*start* (s) seeks first; frame times then count from it.
+        *keyframes*: read only the keyframes (``keyframe_gap``)."""
         self.path = path
+        self.keyframes = keyframes
         self.start = max(0.0, start)
         self.info = info
         self.fps = fps
@@ -231,6 +264,7 @@ class FrameDecoder:
             *hw,
             "-noautorotate",
             *(["-ss", f"{self.start:.3f}"] if self.start else []),
+            *(["-discard", "nokey"] if self.keyframes else []),
             "-i",
             str(self.path),
             "-vf",

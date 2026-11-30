@@ -93,3 +93,24 @@ def test_modes_that_never_work_are_skipped(monkeypatch):
     decode._note("cuda", True)
     decode._note("cuda", False)
     assert [m[0] for m in decode._modes()] == ["cuda", "cuda-copy"]
+
+
+def test_keyframe_gap_and_keyframes_only_decode(tmp_path: Path):
+    src = tmp_path / "gop.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=s=320x240:d=4:r=25",
+            "-g", "25", "-keyint_min", "25", "-sc_threshold", "0",
+            "-pix_fmt", "yuv420p", str(src),
+        ],
+        check=True,
+    )
+    assert abs(decode.keyframe_gap(src) - 1.0) < 0.05
+    assert decode.keyframe_gap(tmp_path / "missing.mp4") is None
+    info = probe(src)
+    with FrameDecoder(src, info, fps=1, max_side=320, keyframes=True) as dec:
+        assert dec._cmd([], False).index("-discard") < dec._cmd([], False).index("-i")
+        frames = list(dec.frames())
+    assert 3 <= len(frames) <= 4
+    assert [f.t for f in frames[:3]] == [0.0, 1.0, 2.0]
