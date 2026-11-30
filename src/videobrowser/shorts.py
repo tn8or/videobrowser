@@ -11,7 +11,8 @@ day on one clock (``sync.py``), groups events into themed moments
 - ``shorts/YYYY-MM-DD/moments.json``: what was found, for checking by hand
 
 A short is a folder of its source clips, numbered in order, to put together
-in an editor (joining them with ffmpeg clicks in the sound). ``klip.txt``
+in an editor; ``--render`` also joins them into one .mp4 without clicks in
+the sound and writes a Final Cut timeline (``cuts.py``). ``klip.txt``
 lists which part of each clip the moment covers. Each piece is the vertical
 follow-cam clip that covers it (crop and HUD included), copied whole. A piece
 no vertical clip covers (a rear-camera hand-over that did not make the clip
@@ -1538,6 +1539,8 @@ def collect_short(
     jobs: int = 1,
     names: dict[int, list[str]] | None = None,
     starts: dict[str, float] | None = None,
+    finished: bool = False,
+    path_map: list[tuple[str, str]] | None = None,
 ) -> Path | None:
     """Folder with the source clips of *plan*, in order, for editing by hand.
 
@@ -1546,12 +1549,16 @@ def collect_short(
     is cut from the GoPro files, *jobs* of those cuts at a time. ``klip.txt``
     lists each file with the part the plan would use. *names*, when given,
     gets each moment's file names by its index in ``plan.moments``, and
-    *starts* each file's first frame on the day's clock.
+    *starts* each file's first frame on the day's clock. *finished*: also
+    write the short as one .mp4 and a Final Cut timeline (``cuts.py``),
+    *path_map* rewriting the original files' paths in the latter.
     """
     dest.mkdir(parents=True, exist_ok=True)
     lines = [f"{plan.name}: {len(plan.moments)} moments, {plan.duration:.0f} s", ""]
     copied: dict[Path, str] = {}
     cuts: list[tuple[Segment, str]] = []
+    pieces: list[tuple[str, float, float]] = []  # file name, start in it, seconds
+    sources: list[tuple[Segment, float, float, str]] = []  # recording span of each piece
     for i, moment in enumerate(plan.moments, start=1):
         for j, segment in enumerate(moment.segments):
             cam = day.facing(segment.recording_id)
@@ -1564,6 +1571,7 @@ def collect_short(
                     cuts.append((segment, name))
                     use = "whole file"
                     file_t0 = segment.t_start
+                    start, duration = 0.0, segment.duration
                 else:
                     src, start, duration, file_t0 = found
                     name = copied.get(src) or f"{stem}_{src.name}"
@@ -1571,6 +1579,8 @@ def collect_short(
                         shutil.copy2(src, dest / name)
                         copied[src] = name
                     use = f"{start:.1f}-{start + duration:.1f} s"
+                pieces.append((name, start, duration))
+                sources.append((segment, file_t0 + start, duration, stem))
             except Exception as exc:
                 # All or nothing: an incomplete folder must not replace a whole one.
                 raise RuntimeError(f"{segment.recording_id}@{segment.t_start:.0f}s: {exc}") from exc
@@ -1599,8 +1609,45 @@ def collect_short(
     else:
         for item in cuts:
             cut(item)
+    if finished:
+        finish_short(plan.name, day, dest, pieces, sources, path_map)
+        lines += ["", f"{plan.name}.mp4: the finished short; {plan.name}.fcpxml: the same cut for Final Cut"]
     (dest / "klip.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return dest
+
+
+def source_pieces(day: DayData, segment: Segment, t0: float, seconds: float, name: str) -> list:
+    """The original files' parts that hold *seconds* from *t0* of
+    *segment*'s recording (more than one where it crosses a chapter)."""
+    from videobrowser.cuts import SourcePiece
+
+    clock = day.clocks[segment.recording_id]
+    rotation = day.rotations.get(segment.recording_id, 0)
+    end = min(t0 + seconds, clock.duration)
+    out = []
+    for chapter in clock.chapters:
+        lo = max(t0, chapter.offset)
+        hi = min(end, chapter.offset + chapter.duration)
+        if hi - lo >= 0.04:
+            out.append(SourcePiece(Path(chapter.path), lo - chapter.offset, hi - lo, name, rotation))
+    return out
+
+
+def finish_short(
+    name: str,
+    day: DayData,
+    dest: Path,
+    pieces: list[tuple[str, float, float]],
+    sources: list[tuple[Segment, float, float, str]],
+    path_map: list[tuple[str, str]] | None = None,
+) -> None:
+    """``<name>.mp4`` and ``<name>.fcpxml`` in *dest* (``cuts.py``)."""
+    from videobrowser.cuts import Piece, render_short, write_fcpxml
+
+    render_short([Piece(dest / f, start, seconds) for f, start, seconds in pieces], dest / f"{name}.mp4")
+    originals = [p for seg, t0, seconds, stem in sources for p in source_pieces(day, seg, t0, seconds, stem)]
+    if originals:
+        write_fcpxml(name, originals, dest / f"{name}.fcpxml", path_map)
 
 
 # --- index page ------------------------------------------------------------
@@ -1732,8 +1779,11 @@ def build_shorts(
     explore: float = 0.1,
     corners: bool = True,
     extra_angle: bool = True,
+    finished: bool = False,
+    path_map: list[tuple[str, str]] | None = None,
 ) -> dict[str, list[Path]]:
-    """*corners*: add moments around the sharpest corners of the front
+    """*finished*: also write each short as one .mp4 and a Final Cut
+    timeline (``cuts.py``; *path_map* for the latter). *corners*: add moments around the sharpest corners of the front
     cameras (``corner_moments``). *ratings*: register the day's moments and their files in the local
     ratings database (``ratings.py``). *min_score* / *top* / *explore*:
     skip moments the learned score rates low (``learn.gate``)."""
@@ -1842,7 +1892,10 @@ def build_shorts(
                 names: dict[int, list[str]] = {}
                 starts: dict[str, float] = {}
                 try:
-                    path = collect_short(plan, day, partial, jobs=jobs, names=names, starts=starts)
+                    path = collect_short(
+                        plan, day, partial, jobs=jobs, names=names, starts=starts,
+                        finished=finished, path_map=path_map,
+                    )
                 except Exception as exc:
                     print(f"  [short {n} of {len(plans)}] {plan.name} failed: {exc}")
                     shutil.rmtree(partial, ignore_errors=True)

@@ -271,6 +271,8 @@ shorts/2026-08-01/
     02a_104501_overtake_front_<clip>.mp4   # one moment, two cameras
     02b_104501_overtake_rear.mp4
     klip.txt               # each file, its moment and the part to use
+    action-01.mp4          # with --render: the finished short
+    action-01.fcpxml       # with --render: the same cut for Final Cut Pro
   overhalinger-01/         # one series per theme (needs at least 2 moments)
   overhalet-01/
   indhentninger-01/
@@ -282,6 +284,18 @@ shorts/2026-08-01/
   index.html               # the shorts + every clip of the day, by type
   moments.json             # what was found and how each camera was synced
 ```
+
+**Finished cuts.** `shorts --render` also writes each short as one 1080x1920
+`.mp4` (NVENC when the machine has it, else x264). Every piece's sound is
+re-encoded and faded in and out over 30 ms before the pieces are joined, so
+there is no click where a piece starts or ends mid-wave, and each piece's
+sound is cut or padded to its picture so they stay together. Beside it,
+`<short>.fcpxml` (FCPXML 1.9) is the same cut as a Final Cut Pro timeline
+on the original GoPro files, with their in and out points on the files' own
+timecode. Final Cut centres the 9:16 crop (`fill`); reframe it there. When
+Final Cut runs on another machine, `--fcp-path-map FROM=TO` rewrites where
+the files are, e.g.
+`--fcp-path-map "\\192.168.50.2\FinalCutDump=/Volumes/FinalCutDump"`.
 
 **Cameras on one clock.** Every recording of a day starts from its GoPro GPS
 time. Overlapping recordings (front, rear, helmet) are then laid on top of
