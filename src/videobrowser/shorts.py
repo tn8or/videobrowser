@@ -351,7 +351,11 @@ def load_days(db: ScanDB, out_dir: Path) -> dict[str, DayData]:
     for rid, samples in db.vehicles().items():
         if rid in owner:
             owner[rid].vehicles[rid] = samples
-    for rid in db.recordings_with_pictures():
+    from videobrowser.pictures import model_in_use
+
+    # One embedding space: recordings embedded with another --picture-model
+    # count as without pictures.
+    for rid in db.recordings_with_pictures(model_in_use(db.picture_models())):
         if rid in owner:
             owner[rid].picture_db = db.path
             owner[rid].with_pictures.add(rid)

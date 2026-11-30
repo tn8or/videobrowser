@@ -139,3 +139,103 @@ def test_cli_has_pictures_command_and_scan_switch():
     assert args.cmd == "pictures" and args.date == ["2026-08-01"] and not args.force
     scan = build_parser().parse_args(["scan", "in", "-o", "out", "--no-pictures"])
     assert scan.no_pictures
+
+
+def test_embed_recording_seeks_all_intra_files_and_falls_back(monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from videobrowser import decode, pictures
+
+    class Model:
+        def encode(self, images):
+            return np.ones((len(images), 4), dtype=np.float32)
+
+        def looks(self, vecs):
+            return [{} for _ in vecs]
+
+    chapter = SimpleNamespace(path="a.mov", info=None, offset=100.0)
+    recording = SimpleNamespace(chapters=[chapter])
+    monkeypatch.setattr(decode, "keyframe_gap", lambda path: 0.04)
+    image = np.zeros((4, 4, 3), dtype=np.uint8)
+    monkeypatch.setattr(
+        decode, "seek_frames", lambda *a, **k: iter([decode.Frame(t, image) for t in (0.0, 1.0, 2.0)])
+    )
+    rows = pictures.embed_recording(recording, 0, Model())
+    assert [t for t, _, _ in rows] == [100.0, 101.0, 102.0]
+
+    def no_av(*a, **k):
+        raise ImportError("av")
+
+    used = []
+
+    class Whole:
+        def __init__(self, path, info, **kw):
+            used.append(kw["keyframes"])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def frames(self):
+            yield decode.Frame(0.0, image)
+
+    monkeypatch.setattr(decode, "seek_frames", no_av)
+    monkeypatch.setattr(decode, "FrameDecoder", Whole)
+    assert [t for t, _, _ in pictures.embed_recording(recording, 0, Model())] == [100.0]
+    assert used == [True]
+
+
+def test_fill_ratings_gives_rated_moments_without_a_picture_theirs(tmp_path):
+    from videobrowser.pictures import fill_ratings
+    from videobrowser.ratings import ClipRecord, RatingsDB
+
+    scan = ScanDB.open(tmp_path / "scan.sqlite")
+    scan.save_pictures("GX1", "fake", [(float(t), np.eye(4)[0], {"look_track": 0.8}) for t in range(30)])
+    ratings = RatingsDB.open(tmp_path / "r.sqlite")
+
+    def rec(rid, t0, features):
+        return ClipRecord("2026-08-01", rid, 600.0, "clip", t0, t0 + 6, 1785571200.0 + t0, features=features)
+
+    bare = ratings.register(rec("GX1", 10.0, {"riders": 2}))
+    has = ratings.register(rec("GX1", 20.0, {"riders": 1, "picture": "kept"}))
+    other = ratings.register(rec("GX2", 10.0, {"riders": 3}))  # no pictures for that recording
+    before = ratings.clip(bare)["last_seen"]
+    assert fill_ratings(scan, ratings) == 1
+    got = json.loads(ratings.clip(bare)["features"])
+    assert got["riders"] == 2 and got["look_track"] == 0.8 and got["day"] == "2026-08-01"
+    assert np.allclose(unpack(got["picture"]), [1, 0, 0, 0])
+    assert ratings.clip(bare)["last_seen"] >= before  # so ratings sync sends it on
+    assert json.loads(ratings.clip(has)["features"])["picture"] == "kept"
+    assert "picture" not in json.loads(ratings.clip(other)["features"])
+    assert fill_ratings(scan, ratings) == 0
+    ratings.close()
+    scan.close()
+
+
+def test_one_embedding_space_when_days_were_embedded_with_two_models(tmp_path):
+    from videobrowser.pictures import DEFAULT_MODEL, model_in_use
+
+    assert model_in_use({}) is None
+    assert model_in_use({"A": "small", "B": "small", "C": DEFAULT_MODEL}) == DEFAULT_MODEL
+    assert model_in_use({"A": "small", "B": "small", "C": "big"}) == "small"
+    db = ScanDB.open(tmp_path / "scan.sqlite")
+    db.save_pictures("GX1", DEFAULT_MODEL, [(1.0, np.eye(4)[0], {"look_track": 1.0})])
+    db.save_pictures("GX2", "other", [(1.0, np.eye(8)[0], {"look_track": 0.0})])
+    assert db.recordings_with_pictures() == {"GX1", "GX2"}
+    assert db.recordings_with_pictures(DEFAULT_MODEL) == {"GX1"}
+    assert db.picture_models() == {"GX1": DEFAULT_MODEL, "GX2": "other"}
+    db.close()
+    # A moment's rows of two lengths: the mean is taken over the common one.
+    rows = [(0.0, np.eye(4)[0], {}), (1.0, np.eye(4)[0], {}), (2.0, np.eye(8)[1], {})]
+    assert unpack(moment_picture(rows)["picture"]).shape == (4,)
+    # Voted moments of another model are left out of looks_liked.
+    feats = [{"picture": pack(np.eye(4)[i % 2]), "day": f"d{i % 3}"} for i in range(30)]
+    feats += [{"picture": pack(np.eye(8)[0]), "day": "d9"} for _ in range(5)]
+    y = np.array([float(i % 2) for i in range(35)])
+    refs = learn.Refs.build(feats, y, np.ones(35))
+    assert refs.vecs.shape == (30, 4)
+    assert refs.looks_liked({"picture": pack(np.eye(8)[0]), "day": "d1"}) is None

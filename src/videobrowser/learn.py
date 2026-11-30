@@ -221,9 +221,17 @@ class Refs:
     @classmethod
     def build(cls, feats: list[dict], y: np.ndarray, w: np.ndarray) -> Refs | None:
         keep = [i for i, f in enumerate(feats) if f.get("picture")]
+        if not keep:
+            return None
+        found = {i: _unit(unpack(feats[i]["picture"])) for i in keep}
+        # One embedding space: vectors of another picture model (another
+        # length) are left out.
+        sizes = [v.shape[0] for v in found.values()]
+        size = max(set(sizes), key=lambda n: (sizes.count(n), n))
+        keep = [i for i in keep if found[i].shape[0] == size]
         if len(keep) < KNN_MIN or len({float(y[i]) for i in keep}) < 2:
             return None
-        vecs = np.stack([_unit(unpack(feats[i]["picture"])) for i in keep])
+        vecs = np.stack([found[i] for i in keep])
         return cls(vecs, y[keep].astype(float), w[keep].astype(float), [feats[i].get("day") for i in keep])
 
     def looks_liked(self, features: dict) -> float | None:

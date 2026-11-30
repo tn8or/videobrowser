@@ -268,6 +268,11 @@ def build_parser() -> argparse.ArgumentParser:
     pictures_p.add_argument("--device", default="auto", help="auto | cuda | mps | cpu")
     pictures_p.add_argument("--picture-model", default=None, help="open_clip MODEL:WEIGHTS (default ViT-B-16:datacomp_xl_s13b_b90k)")
     pictures_p.add_argument("--force", action="store_true", help="Embed again recordings that already have pictures")
+    pictures_p.add_argument(
+        "--no-ratings",
+        action="store_true",
+        help="Don't give the rated moments without a picture theirs (ratings database)",
+    )
 
     shorts = sub.add_parser(
         "shorts",
@@ -507,10 +512,8 @@ def pictures_cmd(args: argparse.Namespace) -> int:
         metas = [m for m in db.recording_metas() if not args.date or m["date_label"] in args.date]
         todo = [m for m in metas if args.force or not db.pictures_done(m["recording_id"], spec)]
         print(f"pictures: {len(todo)} of {len(metas)} recording(s) to embed with {spec} on {device}")
-        if not todo:
-            return 0
-        model = load_model(spec, device)
-        if model is None:
+        model = load_model(spec, device) if todo else None
+        if todo and model is None:
             return 1
         for i, meta in enumerate(todo, 1):
             rid = meta["recording_id"]
@@ -523,6 +526,17 @@ def pictures_cmd(args: argparse.Namespace) -> int:
             rows = embed_recording(recording, int(meta["rotation"]), model)
             db.save_pictures(rid, spec, rows)
             print(f"{at} {rid}: {len(rows)} frame(s)")
+        if not args.no_ratings:
+            from videobrowser.pictures import fill_ratings
+            from videobrowser.ratings import RatingsDB
+
+            ratings = RatingsDB.open()
+            try:
+                n = fill_ratings(db, ratings)
+            finally:
+                ratings.close()
+            if n:
+                print(f"ratings: {n} moment(s) without a picture got theirs")
     finally:
         db.close()
     print("next: videobrowser shorts -o " + str(out) + " (fills the moments' picture features), then train")

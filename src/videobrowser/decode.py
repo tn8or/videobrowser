@@ -203,6 +203,32 @@ def keyframe_gap(path: Path, seconds: float = 6.0) -> float | None:
     return max(b - a for a, b in zip(times, times[1:]))
 
 
+def seek_frames(path: Path, info: VideoInfo, every: float, max_side: int, rotation: int = 0) -> Iterator[Frame]:
+    """One frame every *every* seconds by seeking to it (PyAV, optional:
+    raises ImportError without it). Meant for all-intra files (ProRes):
+    each seek reads only that frame, where ``FrameDecoder`` reads the whole
+    file. A file PyAV cannot open raises ``av.error.FFmpegError``."""
+    import av
+
+    width, height = scaled_size(info.width, info.height, max_side, rotation)
+    pre_w, pre_h = (height, width) if rotation % 180 else (width, height)
+    with av.open(str(path)) as container:
+        stream = container.streams.video[0]
+        # Frame threads would decode several frames ahead of each seek.
+        stream.thread_type = "SLICE"
+        tb = stream.time_base
+        duration = info.duration or (float(container.duration) / av.time_base if container.duration else 0.0)
+        t = 0.0
+        while t < duration:
+            container.seek(int(t / tb), stream=stream, backward=True, any_frame=False)
+            for frame in container.decode(stream):
+                if frame.time is None or frame.time + 1e-3 >= t - 0.5 / max(info.fps or 25.0, 1.0):
+                    image = frame.to_ndarray(format="bgr24", width=pre_w, height=pre_h)
+                    yield Frame(t=t, image=rotate_bgr(image, rotation))
+                    break
+            t += every
+
+
 @dataclass
 class Frame:
     t: float

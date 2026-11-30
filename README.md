@@ -607,6 +607,16 @@ videobrowser shorts -o OUT              # puts them in each moment's features
 videobrowser train --explain
 ```
 
+`pictures` is mostly limited by reading the files (from a NAS, say). GoPro
+files have a keyframe about every second, so only those are read, about
+half the file. Files where every frame is a keyframe (ProRes exports from
+Final Cut) are read one frame a second by seeking, with PyAV (in the
+`pictures` extra); without PyAV they are read whole.
+
+`pictures` also gives the moments in the ratings database that have no
+picture yet theirs (those only `verticals` or an older `shorts` run
+registered), so every vote can use them; `--no-ratings` leaves that out.
+
 Each moment then gets two kinds of inputs for the learned score:
 
 - **Looks**: how much the picture matches one plain description against

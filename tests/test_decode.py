@@ -114,3 +114,24 @@ def test_keyframe_gap_and_keyframes_only_decode(tmp_path: Path):
         frames = list(dec.frames())
     assert 3 <= len(frames) <= 4
     assert [f.t for f in frames[:3]] == [0.0, 1.0, 2.0]
+
+
+def test_seek_frames_one_a_second_upright(tmp_path: Path):
+    pytest = __import__("pytest")
+    pytest.importorskip("av")
+    src = tmp_path / "intra.mov"
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=s=320x240:d=3.5:r=25",
+            "-c:v", "prores_ks", "-profile:v", "0", str(src),
+        ],
+        check=True,
+    )
+    assert decode.keyframe_gap(src) < 0.1
+    info = probe(src)
+    frames = list(decode.seek_frames(src, info, 1.0, 160, rotation=90))
+    assert [f.t for f in frames] == [0.0, 1.0, 2.0, 3.0]
+    assert frames[0].image.shape == (160, 120, 3)  # turned upright
+    whole = [f.image for f in FrameDecoder(src, info, fps=1, max_side=160, rotation=90).frames()]
+    assert np.abs(frames[2].image.astype(int) - whole[2].astype(int)).mean() < 8
