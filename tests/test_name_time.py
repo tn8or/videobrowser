@@ -1,0 +1,47 @@
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+from videobrowser.cli import build_parser
+from videobrowser.probe import local_date_label, name_utc, probe
+
+
+def _utc(*args):
+    return datetime(*args, tzinfo=timezone.utc).timestamp()
+
+
+def test_name_utc_reads_racebox_style_names_as_local_time():
+    # RaceBox names a session by local time: "on 24-05-2025 11-20" logs from 09:20 UTC (summer).
+    assert name_utc("RaceBox Track Session on 24-05-2025 11-20.vbo") == _utc(2025, 5, 24, 9, 20)
+    # Final Cut keeps the name of the RaceBox CSV, typo and all.
+    assert name_utc(r"\\nas\x\RaceBox Track Sessionon 24-05-2025 11-20.csv.mov") == _utc(2025, 5, 24, 9, 20)
+    # A copy number after the time is not seconds.
+    assert name_utc("RaceBox Track Sessionon 29-06-2025 12-20-2.csv.mov") == _utc(2025, 6, 29, 10, 20)
+    assert name_utc("clip 2026-05-15 09.24.07.mov") == _utc(2026, 5, 15, 7, 24, 7)
+    assert name_utc("winter 01-02-2026 10-00.mov") == _utc(2026, 2, 1, 9, 0)  # CET: one hour
+    for name in ("GX010012.MP4", "IMG_4498.mov", "att.2DBKlezvPTIgF6c2iRHW3TfOAw84ANHXpG6bKi90URA.mp4",
+                 "31-02-2025 10-00.mov", "24-05-1904 11-20.mov"):
+        assert name_utc(name) is None
+    assert local_date_label(name_utc("RaceBox Track Sessionon 15-05-2026 14-41.mov")) == "2026-05-15"
+
+
+def test_probe_falls_back_to_the_name_only_without_a_metadata_date(tmp_path: Path):
+    def make(name, extra=()):
+        path = tmp_path / name
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=s=160x120:d=1:r=10",
+             *extra, "-pix_fmt", "yuv420p", str(path)],
+            check=True,
+        )
+        return path
+
+    bare = make("RaceBox Track Sessionon 24-05-2025 11-20.mov")
+    assert probe(bare).creation_utc == _utc(2025, 5, 24, 9, 20)
+    dated = make("RaceBox Track Session on 01-08-2025 09-15.mov", ["-metadata", "creation_time=2025-08-01T09:30:00Z"])
+    # The metadata's own date wins (its digits are local time, see _creation_utc).
+    assert probe(dated).creation_utc == _utc(2025, 8, 1, 7, 30)
+
+
+def test_scan_only_option():
+    args = build_parser().parse_args(["scan", "-o", "out", "in", "--only", "RaceBox Track Session", "--only", "x"])
+    assert args.only == ["RaceBox Track Session", "x"]

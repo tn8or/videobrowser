@@ -85,6 +85,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="On cuda: run the detector as a TensorRT FP16 engine (built once next to the model)",
     )
     scan.add_argument("--force", action="store_true", help="Reprocess recordings already in the SQLite log")
+    scan.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="Only files whose path contains TEXT (repeatable), e.g. to rescan some files under the same input folder",
+    )
     scan.add_argument("--previews", type=int, default=8, help="Annotated preview JPEGs per recording")
     scan.add_argument(
         "--lean-gate",
@@ -514,6 +521,10 @@ def scan_cmd(args: argparse.Namespace) -> int:
     )
     if args.exclude:
         print("exclude: " + ", ".join(args.exclude))
+    if args.only:
+        needles = [t.lower() for t in args.only]
+        paths = [p for p in paths if any(t in str(p).lower() for t in needles)]
+        print("only: " + ", ".join(args.only))
     if not paths:
         print("no video files found", file=sys.stderr)
         return 1
