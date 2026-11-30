@@ -190,8 +190,10 @@ def map_path(path: Path | str, mapping: list[tuple[str, str]] | None) -> str:
     for old, new in mapping or []:
         norm_old = old.replace("\\", "/").rstrip("/")
         norm_text = text.replace("\\", "/")
-        if norm_text.lower().startswith(norm_old.lower()):
-            return new.rstrip("/") + norm_text[len(norm_old):]
+        head, rest = norm_text[: len(norm_old)], norm_text[len(norm_old) :]
+        # A whole folder only: "/share" must not take "/share2/...".
+        if head.lower() == norm_old.lower() and (not rest or rest.startswith("/")):
+            return new.rstrip("/") + rest
     return text.replace("\\", "/")
 
 

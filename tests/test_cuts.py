@@ -104,6 +104,10 @@ def test_fcpxml_places_pieces_on_frames():
 def test_paths_and_urls():
     assert map_path(r"\\NAS\Share\a b.mp4", [(r"\\nas\share", "/Volumes/s")]) == "/Volumes/s/a b.mp4"
     assert map_path(r"D:\x\y.mp4", None) == "D:/x/y.mp4"
+    # Whole folders only: a map for /share leaves /share2 alone.
+    assert map_path("/share2/a.mp4", [("/share", "/Volumes/s")]) == "/share2/a.mp4"
+    assert map_path("/share/a.mp4", [("/share/", "/Volumes/s")]) == "/Volumes/s/a.mp4"
+    assert map_path("/share", [("/share", "/Volumes/s")]) == "/Volumes/s"
     assert file_url("D:/x/a b.mp4") == "file:///D:/x/a%20b.mp4"
     assert file_url("//nas/share/a.mp4") == "file://nas/share/a.mp4"
     assert file_url("/Volumes/s/a.mp4") == "file:///Volumes/s/a.mp4"
