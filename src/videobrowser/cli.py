@@ -320,6 +320,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Share of the left-out moments kept anyway, so the model sees its low picks too (default 0.1)",
     )
     shorts.add_argument(
+        "--no-picture-tags",
+        action="store_true",
+        help="Don't leave out moments the picture says are the paddock, or move ones it says have the wrong theme",
+    )
+    shorts.add_argument(
         "--no-extra-angle",
         action="store_true",
         help="Don't add a front camera's view of the same seconds to moments only a rear camera saw",
@@ -443,6 +448,7 @@ def shorts_cmd(args: argparse.Namespace) -> int:
         explore=args.explore,
         corners=not args.no_corners,
         extra_angle=not args.no_extra_angle,
+        picture_tags=not args.no_picture_tags,
     )
     return 0
 
@@ -832,6 +838,15 @@ def train_cmd(args: argparse.Namespace) -> int:
             print("What the votes say (per standard deviation; + pulls a moment up):")
             for line in learn.explain(found[1]):
                 print("  " + line)
+            report = found[2].get("tags")
+            if report:
+                from videobrowser.tags import MIN_AUC
+
+                print(f"Quick tags from the picture (AUC on unseen days; used from {MIN_AUC}):")
+                for tag, r in report.items():
+                    auc = "too few to tell" if r.get("auc") is None else f"AUC {r['auc']:.2f}"
+                    used = " - used" if r.get("auc") is not None and r["auc"] >= MIN_AUC else ""
+                    print(f"  {tag}: {r['positives']} tagged vs {r['negatives']} untagged, {auc}{used}")
     finally:
         db.close()
     return 0

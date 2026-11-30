@@ -105,6 +105,7 @@ def list_moments(
     ):
         files.setdefault(f["clip_key"], []).append((f["kind"], f["path"], f["start"]))
     under = under.resolve() if under is not None else None
+    tagset = _tagset(db)
     out = []
     for row in rows:
         if day and row["date_label"] != day:
@@ -131,6 +132,7 @@ def list_moments(
                 "vote": vote,
                 "tags": json.loads(row["tags"] or "[]"),
                 "explore": any(str(w).startswith("explore:") for w in json.loads(row["why"] or "[]")),
+                "guess": _guess(tagset, row["features"]),
                 "files": [
                     {"n": i, "kind": kind, "name": Path(path).name, "start": start}
                     for i, (kind, path, start) in shown
@@ -159,6 +161,29 @@ def list_moments(
     else:
         out.sort(key=lambda m: (m["day"], m["utc_start"], m["theme"]))
     return out
+
+
+def _tagset(db: RatingsDB):
+    """The quick-tag models of the learned score in use (``tags.py``), None
+    before there are any."""
+    from videobrowser.learn import current
+
+    try:
+        found = current(db)
+    except (ValueError, KeyError, sqlite3.Error):
+        return None
+    return found[1].tagset if found else None
+
+
+def _guess(tagset, features: str | None) -> dict[str, float]:
+    """{tag: probability} the picture gives a moment, the likely ones only
+    (``tags.SHOW_FROM``), most likely first."""
+    from videobrowser.tags import SHOW_FROM
+
+    if tagset is None:
+        return {}
+    probs = tagset.predict(json.loads(features or "{}"))
+    return dict(sorted(((t, p) for t, p in probs.items() if p >= SHOW_FROM), key=lambda tp: -tp[1]))
 
 
 def _identity(path: str) -> tuple[int, int, str]:
@@ -850,6 +875,12 @@ function show() {
   $('why').innerHTML = '';
   for (const w of m.why) { const li = document.createElement('li'); li.textContent = w; $('why').appendChild(li); }
   if (!m.why.length) $('why').innerHTML = '<li class="dim">not recorded</li>';
+  // What the picture alone suggests (tag models learned from your quick tags).
+  for (const [t, p] of Object.entries(m.guess || {})) {
+    const li = document.createElement('li');
+    li.textContent = `probably ${t} ${(p * 100).toFixed(0)}% (picture)`;
+    $('why').appendChild(li);
+  }
   // The speed the pace check went by, and where it came from (camera GPS,
   // RaceBox, or none), so a wrong RaceBox placement shows against the video.
   const fe = m.features || {};

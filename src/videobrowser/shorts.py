@@ -1422,6 +1422,46 @@ def learned_scores(moments: list[Moment], day: DayData, scorer, min_speed: float
     return known
 
 
+def picture_tag_moments(moments: list[Moment], known: dict, scorer, left_out: list[Moment]) -> list[Moment]:
+    """Act on the quick tags the picture is sure of (``tags.py``, learned
+    with the score): a moment it calls the paddock or a bad picture with
+    ``tags.SURE`` or more goes to *left_out*, one it calls the wrong theme
+    goes to the mixed action shorts, as the rated tags do (``apply_tags``).
+    Own crashes and off-tracks, and moments a "crash seen" tag keeps, are
+    left alone. *known*: ``learned_scores``' result."""
+    from videobrowser.tags import LEAVE_OUT, SURE
+
+    tagset = getattr(getattr(scorer, "model", None), "tagset", None)
+    if tagset is None:
+        return moments
+    kept: list[Moment] = []
+    gone = moved = 0
+    for m in moments:
+        probs = tagset.predict(known[id(m)][0])
+        if m.keep or m.theme in ACTION_EXEMPT_THEMES:
+            kept.append(m)
+            continue
+        sure = [(t, probs[t]) for t in LEAVE_OUT if probs.get(t, 0.0) >= SURE]
+        if sure:
+            tag, p = sure[0]
+            m.why.append(f"left out: probably {tag} {p:.0%} (picture)")
+            left_out.append(m)
+            gone += 1
+            continue
+        p = probs.get(WRONG_THEME_TAG, 0.0)
+        if p >= SURE and m.theme not in ("action", "clip"):
+            m.why.append(f"was {m.theme}: probably wrong theme {p:.0%} (picture)")
+            m.theme = "action"
+            moved += 1
+        kept.append(m)
+    if gone or moved:
+        print(f"  picture tags: {gone} moment(s) left out, {moved} moved to action")
+    return kept
+
+
+WRONG_THEME_TAG = "wrong theme"
+
+
 def skip_low_scores(
     moments: list[Moment], day: DayData, known: dict, left_out: list[Moment],
     min_score: float, top: float, explore: float, min_speed: float = DEFAULT_MIN_TRACK_KMH,
@@ -1782,8 +1822,10 @@ def build_shorts(
     explore: float = 0.1,
     corners: bool = True,
     extra_angle: bool = True,
+    picture_tags: bool = True,
 ) -> dict[str, list[Path]]:
-    """*corners*: add moments around the sharpest corners of the front
+    """*picture_tags*: act on the quick tags the picture is sure of
+    (``picture_tag_moments``). *corners*: add moments around the sharpest corners of the front
     cameras (``corner_moments``). *ratings*: register the day's moments and their files in the local
     ratings database (``ratings.py``). *min_score* / *top* / *explore*:
     skip moments the learned score rates low (``learn.gate``)."""
@@ -1849,6 +1891,8 @@ def build_shorts(
         if any(tag_spans.values()):
             moments = apply_tags(moments, day, tag_spans)
         known = learned_scores(moments, day, scorer, min_speed)
+        if picture_tags:
+            moments = picture_tag_moments(moments, known, scorer, left_out)
         moments = skip_low_scores(moments, day, known, left_out, min_score, top, explore, min_speed)
         plans = plan_shorts(moments, max_seconds, max_action_shorts)
         day_dir = out_dir / "shorts" / label
