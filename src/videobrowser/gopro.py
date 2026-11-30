@@ -234,6 +234,22 @@ def iter_video_paths(
     return found
 
 
+def _recording_key(path: Path) -> tuple[str, str, str] | None:
+    match = stem_match(path)
+    if not match:
+        return None
+    return str(path.parent.resolve()), match.group("prefix").upper(), match.group("recording")
+
+
+def whole_recordings(chosen: list[Path], paths: list[Path]) -> list[Path]:
+    """*chosen* plus every other chapter in *paths* of the recordings they
+    belong to, in *paths*' order: a recording is scanned whole or not at
+    all, since a scan replaces all of its rows."""
+    keys = {k for k in map(_recording_key, chosen) if k is not None}
+    picked = set(chosen)
+    return [p for p in paths if p in picked or _recording_key(p) in keys]
+
+
 def group_recordings(
     paths: list[Path],
     input_roots: list[Path] | None = None,

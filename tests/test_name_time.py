@@ -66,3 +66,31 @@ def test_overlays_with_an_alpha_channel_are_not_scanned(tmp_path: Path, capsys):
     found = group_recordings([overlay, camera], input_roots=[tmp_path])
     assert [r.chapters[0].path.name for r in found] == ["GX010001.MP4"]
     assert "not camera footage" in capsys.readouterr().out
+
+
+def test_scan_only_keeps_every_chapter_of_a_matching_recording(tmp_path: Path, monkeypatch):
+    from videobrowser import cli
+    from videobrowser.gopro import whole_recordings
+
+    a, b = tmp_path / "day" / "GX011427.MP4", tmp_path / "day" / "GX021427.MP4"
+    other_day = tmp_path / "other" / "GX021427.MP4"  # same name, another folder: another recording
+    loner, overlay = tmp_path / "day" / "clip.mov", tmp_path / "day" / "RaceBox Track Sessionon 01-08-2025 09-15.mov"
+    paths = [a, b, other_day, loner, overlay]
+    assert whole_recordings([b], paths) == [a, b]
+    assert whole_recordings([overlay], paths) == [overlay]
+
+    class Grouped(Exception):
+        pass
+
+    def group(found, input_roots=None):
+        raise Grouped(found)
+
+    monkeypatch.setattr(cli, "iter_video_paths", lambda *a, **k: paths)
+    monkeypatch.setattr(cli, "group_recordings", group)
+    args = build_parser().parse_args(["scan", "-o", str(tmp_path / "out"), str(tmp_path), "--only", "GX021427"])
+    try:
+        cli.scan_cmd(args)
+    except Grouped as got:
+        assert got.args[0] == [a, b, other_day]  # chapter 1 comes along
+    else:
+        raise AssertionError("scan did not group")

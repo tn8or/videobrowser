@@ -13,6 +13,7 @@ from videobrowser.gopro import (
     iter_video_paths,
     recording_day,
     sort_by_start,
+    whole_recordings,
 )
 from videobrowser.motion import DEFAULT_THRESHOLD
 from videobrowser.pipeline import ScanConfig, pick_device, scan_recording
@@ -523,7 +524,10 @@ def scan_cmd(args: argparse.Namespace) -> int:
         print("exclude: " + ", ".join(args.exclude))
     if args.only:
         needles = [t.lower() for t in args.only]
-        paths = [p for p in paths if any(t in str(p).lower() for t in needles)]
+        chosen = [p for p in paths if any(t in str(p).lower() for t in needles)]
+        # A recording's other chapters come along: a scan replaces all of
+        # its rows, so one chapter alone would lose the rest.
+        paths = whole_recordings(chosen, paths)
         print("only: " + ", ".join(args.only))
     if not paths:
         print("no video files found", file=sys.stderr)
