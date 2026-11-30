@@ -80,3 +80,19 @@ def test_shorts_leave_out_sure_paddock_and_move_a_sure_wrong_theme():
     assert moments[2].theme == "action" and moments[2].why[-1].startswith("was catching_up: probably wrong theme")
     assert moments[3].theme == "crash" and moments[4].theme == "duel"  # own crash, kept by a tag
     assert picture_tag_moments(moments[1:], known, None, []) == moments[1:]  # no model, nothing done
+
+
+def test_tags_use_one_picture_model_even_at_the_same_length():
+    from videobrowser.pictures import DEFAULT_MODEL
+
+    feats, tag_sets, _ = _moments()
+    # Ten moments embedded with another model of the same length: never
+    # learned from, and nothing predicted for them.
+    other = [{**f, "picture_model": "other:weights"} for f in feats[:10]]
+    tagset, held = tags.build(other + feats[10:], tag_sets, [f["day"] for f in feats])
+    assert tagset.picture_model == DEFAULT_MODEL
+    assert tagset.report["paddock"]["positives"] == 40 - 4  # moments 0, 3, 6, 9 left out
+    assert all(not h for h in held[:10])
+    assert tagset.predict(other[0]) == {} and tagset.predict(feats[0])  # no key: the default model
+    again = tags.TagSet.from_json(tagset.to_json())
+    assert again.picture_model == DEFAULT_MODEL and again.predict(other[0]) == {}

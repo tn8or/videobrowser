@@ -285,7 +285,8 @@ def fill_ratings(scan_db, ratings_db) -> int:
     were filled."""
     from videobrowser.ratings import _now
 
-    have = scan_db.recordings_with_pictures(model_in_use(scan_db.picture_models()))
+    model = model_in_use(scan_db.picture_models())
+    have = scan_db.recordings_with_pictures(model)
     now = _now()
     updates = []
     for row in ratings_db.conn.execute(
@@ -301,6 +302,8 @@ def fill_ratings(scan_db, ratings_db) -> int:
             continue
         features.update(found)
         features["day"] = row["date_label"]
+        if model:
+            features["picture_model"] = model
         updates.append((json.dumps(features, sort_keys=True), now, row["clip_key"]))
     ratings_db.conn.executemany("UPDATE clips SET features = ?, last_seen = ? WHERE clip_key = ?", updates)
     ratings_db.conn.commit()

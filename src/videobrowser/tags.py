@@ -55,9 +55,19 @@ def feature_name(tag: str) -> str:
     return "tag_" + tag.replace(" ", "_")
 
 
-def _vec(features: dict) -> np.ndarray | None:
+def picture_model(features: dict) -> str:
+    """The picture model a snapshot's vector came from; snapshots from
+    before that was stored all came from the default one."""
+    from videobrowser.pictures import DEFAULT_MODEL
+
+    return features.get("picture_model") or DEFAULT_MODEL
+
+
+def _vec(features: dict, model: str | None = None) -> np.ndarray | None:
+    """The snapshot's unit picture vector, None without one or when it came
+    from another picture model than *model*."""
     pic = features.get("picture")
-    if not pic:
+    if not pic or (model is not None and picture_model(features) != model):
         return None
     try:
         return unit(unpack(pic))
@@ -99,13 +109,13 @@ def fit_tag(x: np.ndarray, y: np.ndarray) -> TagModel:
 
 
 def _labelled(
-    feats: list[dict], tags: list[set], tag: str
+    feats: list[dict], tags: list[set], tag: str, model: str | None = None
 ) -> tuple[list[int], np.ndarray]:
     """(indices, labels): moments tagged *tag* (1) and those with no tag at
     all (0), among those with a picture."""
     idx, y = [], []
     for i, (f, t) in enumerate(zip(feats, tags)):
-        if _vec(f) is None:
+        if _vec(f, model) is None:
             continue
         if tag in t:
             idx.append(i)
@@ -123,10 +133,13 @@ class TagSet:
 
     models: dict[str, TagModel] = field(default_factory=dict)
     report: dict[str, dict] = field(default_factory=dict)
+    # The picture model the tags were learned on: vectors of another one are
+    # another space, even at the same length.
+    picture_model: str | None = None
 
     def predict(self, features: dict) -> dict[str, float]:
         """{tag: probability} for a moment with a picture, {} without."""
-        v = _vec(features)
+        v = _vec(features, self.picture_model)
         if v is None or not self.models:
             return {}
         out = {}
@@ -140,11 +153,19 @@ class TagSet:
         return {feature_name(t): p for t, p in self.predict(features).items()}
 
     def to_json(self) -> dict:
-        return {"models": {t: m.to_json() for t, m in self.models.items()}, "report": self.report}
+        return {
+            "models": {t: m.to_json() for t, m in self.models.items()},
+            "report": self.report,
+            "picture_model": self.picture_model,
+        }
 
     @classmethod
     def from_json(cls, data: dict) -> TagSet:
-        return cls({t: TagModel.from_json(m) for t, m in data.get("models", {}).items()}, data.get("report", {}))
+        return cls(
+            {t: TagModel.from_json(m) for t, m in data.get("models", {}).items()},
+            data.get("report", {}),
+            data.get("picture_model"),
+        )
 
 
 def build(
@@ -156,17 +177,20 @@ def build(
     or when *with_out_of_day* is off)."""
     from videobrowser.learn import _auc, _day_folds
 
-    result = TagSet()
+    from videobrowser.pictures import model_in_use
+
+    pic_model = model_in_use({str(i): picture_model(f) for i, f in enumerate(feats) if f.get("picture")})
+    result = TagSet(picture_model=pic_model)
     held: list[dict[str, float]] = [{} for _ in feats]
     for tag in TAGS:
-        idx, y = _labelled(feats, tags, tag)
+        idx, y = _labelled(feats, tags, tag, pic_model)
         pos = int(y.sum()) if len(y) else 0
         entry = {"positives": pos, "negatives": int(len(y) - pos), "days": len({days[i] for i in idx}) if idx else 0}
         result.report[tag] = entry
         if pos < MIN_POSITIVES or len(y) - pos < MIN_POSITIVES:
             entry["auc"] = None
             continue
-        vecs = [_vec(feats[i]) for i in idx]
+        vecs = [_vec(feats[i], pic_model) for i in idx]
         size = max({v.shape[0] for v in vecs}, key=[v.shape[0] for v in vecs].count)
         keep = [j for j, v in enumerate(vecs) if v.shape[0] == size]  # one picture model
         idx, y = [idx[j] for j in keep], y[keep]
@@ -195,7 +219,7 @@ def build(
         # never seen, so the full model is fine there.
         day_fold = {lab_days[j]: k for k, test in enumerate(folds) for j in test}
         for i, f in enumerate(feats):
-            v = _vec(f)
+            v = _vec(f, pic_model)
             if v is None or v.shape[0] != size:
                 continue
             k = day_fold.get(days[i])

@@ -285,6 +285,7 @@ class DayData:
     # (``pictures.py``), read per moment: all of a day's vectors would not
     # fit in memory comfortably.
     picture_db: Path | None = None
+    picture_model: str | None = None
     with_pictures: set = field(default_factory=set)
 
     def pictures_between(self, rid: str, t0: float, t1: float) -> list[tuple]:
@@ -355,9 +356,11 @@ def load_days(db: ScanDB, out_dir: Path) -> dict[str, DayData]:
 
     # One embedding space: recordings embedded with another --picture-model
     # count as without pictures.
-    for rid in db.recordings_with_pictures(model_in_use(db.picture_models())):
+    picture_model = model_in_use(db.picture_models())
+    for rid in db.recordings_with_pictures(picture_model):
         if rid in owner:
             owner[rid].picture_db = db.path
+            owner[rid].picture_model = picture_model
             owner[rid].with_pictures.add(rid)
     for rid, day in owner.items():
         rows = db.tracks(rid)
@@ -1272,6 +1275,8 @@ def _picture_features(m: Moment, day: DayData) -> dict:
     out = moment_picture(rows)
     if out:
         out["day"] = day.date_label
+        if getattr(day, "picture_model", None):
+            out["picture_model"] = day.picture_model
     return out
 
 
