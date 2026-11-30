@@ -214,3 +214,28 @@ def test_fill_ratings_gives_rated_moments_without_a_picture_theirs(tmp_path):
     assert fill_ratings(scan, ratings) == 0
     ratings.close()
     scan.close()
+
+
+def test_one_embedding_space_when_days_were_embedded_with_two_models(tmp_path):
+    from videobrowser.pictures import DEFAULT_MODEL, model_in_use
+
+    assert model_in_use({}) is None
+    assert model_in_use({"A": "small", "B": "small", "C": DEFAULT_MODEL}) == DEFAULT_MODEL
+    assert model_in_use({"A": "small", "B": "small", "C": "big"}) == "small"
+    db = ScanDB.open(tmp_path / "scan.sqlite")
+    db.save_pictures("GX1", DEFAULT_MODEL, [(1.0, np.eye(4)[0], {"look_track": 1.0})])
+    db.save_pictures("GX2", "other", [(1.0, np.eye(8)[0], {"look_track": 0.0})])
+    assert db.recordings_with_pictures() == {"GX1", "GX2"}
+    assert db.recordings_with_pictures(DEFAULT_MODEL) == {"GX1"}
+    assert db.picture_models() == {"GX1": DEFAULT_MODEL, "GX2": "other"}
+    db.close()
+    # A moment's rows of two lengths: the mean is taken over the common one.
+    rows = [(0.0, np.eye(4)[0], {}), (1.0, np.eye(4)[0], {}), (2.0, np.eye(8)[1], {})]
+    assert unpack(moment_picture(rows)["picture"]).shape == (4,)
+    # Voted moments of another model are left out of looks_liked.
+    feats = [{"picture": pack(np.eye(4)[i % 2]), "day": f"d{i % 3}"} for i in range(30)]
+    feats += [{"picture": pack(np.eye(8)[0]), "day": "d9"} for _ in range(5)]
+    y = np.array([float(i % 2) for i in range(35)])
+    refs = learn.Refs.build(feats, y, np.ones(35))
+    assert refs.vecs.shape == (30, 4)
+    assert refs.looks_liked({"picture": pack(np.eye(8)[0]), "day": "d1"}) is None

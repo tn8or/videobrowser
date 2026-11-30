@@ -435,8 +435,23 @@ class ScanDB:
         ).fetchone()
         return row is not None and row["model"] == model
 
-    def recordings_with_pictures(self) -> set[str]:
-        return {r[0] for r in self.conn.execute("SELECT DISTINCT recording_id FROM pictures")}
+    def recordings_with_pictures(self, model: str | None = None) -> set[str]:
+        """Recordings with picture rows; with *model*, only those embedded
+        with it (``picture_runs``)."""
+        if model is None:
+            return {r[0] for r in self.conn.execute("SELECT DISTINCT recording_id FROM pictures")}
+        return {
+            r[0]
+            for r in self.conn.execute(
+                "SELECT DISTINCT p.recording_id FROM pictures p "
+                "JOIN picture_runs m ON m.recording_id = p.recording_id WHERE m.model = ?",
+                (model,),
+            )
+        }
+
+    def picture_models(self) -> dict[str, str]:
+        """{recording id: the picture model it was embedded with}."""
+        return {r[0]: r[1] for r in self.conn.execute("SELECT recording_id, model FROM picture_runs")}
 
     def pictures_between(self, recording_id: str, t0: float, t1: float) -> list[tuple]:
         """(t, vector bytes, looks JSON) of *recording_id* from *t0* to *t1*."""

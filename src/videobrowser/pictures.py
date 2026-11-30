@@ -195,6 +195,30 @@ def load_model(spec: str, device: str) -> PictureModel | None:
     return None
 
 
+def model_in_use(models: dict[str, str]) -> str | None:
+    """The picture model to read (*models*: ``ScanDB.picture_models``):
+    ``DEFAULT_MODEL`` when any recording has it, else the most common one.
+    Vectors of two models are different spaces, so a day partly embedded
+    again with another ``--picture-model`` must not mix them."""
+    if not models:
+        return None
+    counts: dict[str, int] = {}
+    for m in models.values():
+        counts[m] = counts.get(m, 0) + 1
+    return DEFAULT_MODEL if DEFAULT_MODEL in counts else max(counts, key=lambda m: (counts[m], m))
+
+
+def _same_size(vecs: list[np.ndarray]) -> list[np.ndarray]:
+    """*vecs* of the most common length only (one embedding space)."""
+    if not vecs:
+        return vecs
+    sizes: dict[int, int] = {}
+    for v in vecs:
+        sizes[v.shape[0]] = sizes.get(v.shape[0], 0) + 1
+    size = max(sizes, key=lambda n: (sizes[n], n))
+    return [v for v in vecs if v.shape[0] == size]
+
+
 def moment_picture(rows: list[tuple[float, bytes | np.ndarray, str | dict]]) -> dict:
     """Features of a moment from its pictures rows ``(t, vector, looks)``:
     the mean of each look, and the mean vector (``picture``)."""
@@ -207,7 +231,7 @@ def moment_picture(rows: list[tuple[float, bytes | np.ndarray, str | dict]]) -> 
         if values:
             out[name] = round(float(np.mean(values)), 3)
     vecs = [np.frombuffer(v, dtype="<f2").astype(np.float32) if isinstance(v, (bytes, bytearray, memoryview)) else np.asarray(v, dtype=np.float32) for _, v, _ in rows]
-    out["picture"] = pack(unit(np.mean(vecs, axis=0)))
+    out["picture"] = pack(unit(np.mean(_same_size(vecs), axis=0)))
     return out
 
 
@@ -261,7 +285,7 @@ def fill_ratings(scan_db, ratings_db) -> int:
     were filled."""
     from videobrowser.ratings import _now
 
-    have = scan_db.recordings_with_pictures()
+    have = scan_db.recordings_with_pictures(model_in_use(scan_db.picture_models()))
     now = _now()
     updates = []
     for row in ratings_db.conn.execute(
