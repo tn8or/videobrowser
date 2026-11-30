@@ -45,3 +45,24 @@ def test_probe_falls_back_to_the_name_only_without_a_metadata_date(tmp_path: Pat
 def test_scan_only_option():
     args = build_parser().parse_args(["scan", "-o", "out", "in", "--only", "RaceBox Track Session", "--only", "x"])
     assert args.only == ["RaceBox Track Session", "x"]
+
+
+def test_overlays_with_an_alpha_channel_are_not_scanned(tmp_path: Path, capsys):
+    from videobrowser.gopro import group_recordings
+
+    overlay = tmp_path / "RaceBox Track Sessionon 24-05-2025 11-20.csv.mov"
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black@0.0:s=160x120:d=1:r=10,format=yuva444p",
+         "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le", str(overlay)],
+        check=True,
+    )
+    camera = tmp_path / "GX010001.MP4"
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=s=160x120:d=1:r=10",
+         "-pix_fmt", "yuv420p", str(camera)],
+        check=True,
+    )
+    assert probe(overlay).has_alpha and not probe(camera).has_alpha
+    found = group_recordings([overlay, camera], input_roots=[tmp_path])
+    assert [r.chapters[0].path.name for r in found] == ["GX010001.MP4"]
+    assert "not camera footage" in capsys.readouterr().out

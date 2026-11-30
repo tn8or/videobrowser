@@ -267,6 +267,10 @@ def group_recordings(
                 print(f"skip unreadable {path.name}: {exc}")
                 skipped = True
                 continue
+            if info.has_alpha:
+                print(f"skip {path.name}: an overlay with an alpha channel, not camera footage")
+                skipped = True
+                continue
             rec.chapters.append(
                 Chapter(
                     path=path,
@@ -289,6 +293,11 @@ def group_recordings(
             info = probe(path)
         except ProbeError as exc:
             print(f"skip unreadable {path.name}: {exc}")
+            continue
+        if info.has_alpha:
+            # RaceBox's data overlay rendered for Final Cut: graphics on a
+            # transparent background, nothing to find in it.
+            print(f"skip {path.name}: an overlay with an alpha channel, not camera footage")
             continue
         rec = Recording(
             recording_id=qualified_recording_id(path, input_roots),

@@ -28,6 +28,9 @@ class VideoInfo:
     # UTC epoch seconds of the recording start, from the clip's creation
     # metadata. None when no usable timestamp is present.
     creation_utc: float | None = None
+    # The picture has an alpha channel: a graphics layer made to lay over
+    # footage (RaceBox's data overlay rendered to ProRes 4444), never a camera.
+    has_alpha: bool = False
 
 
 def ffprobe_json(path: Path) -> dict[str, Any]:
@@ -122,6 +125,10 @@ _NAME_TIME = (
 )
 
 
+# Pixel formats with an alpha channel (ffmpeg names).
+_ALPHA_FORMATS = ("yuva", "rgba", "bgra", "argb", "abgr", "gbrap", "ya8", "ya16")
+
+
 def name_utc(path: Path | str) -> float | None:
     """When *path*'s file name says it was started, as UTC epoch seconds,
     for files whose metadata holds no date (Final Cut exports). The name's
@@ -199,4 +206,5 @@ def probe(path: Path) -> VideoInfo:
         gpmd_index=gpmd_index,
         # No date in the metadata (a Final Cut export): the file name's, if any.
         creation_utc=_creation_utc(fmt.get("tags") or {}) or name_utc(path),
+        has_alpha=str(video.get("pix_fmt") or "").startswith(_ALPHA_FORMATS),
     )

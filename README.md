@@ -262,6 +262,9 @@ time in its name, as local time: "RaceBox Track Sessionon 24-05-2025
 11-20.csv.mov" starts 24 May 2025 11:20 in Denmark, where the RaceBox
 session of that name starts; scan then lays it on the RaceBox log as it does
 any recording without GPS. Without either it lands on the day `unknown`.
+Files whose picture has an alpha channel are skipped: those are graphics
+made to lay over footage (RaceBox's data overlay rendered to ProRes 4444 for
+Final Cut, named like the session), not camera footage.
 Copies of the same recording in several folders (same start time, length and
 file sizes) are scanned once. `videobrowser shorts -o output` then builds the
 shorts of every scanned day (`--date` for one). Run `verticals` first so the
