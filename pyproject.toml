@@ -34,7 +34,9 @@ dev = ["pytest>=8.0"]
 fetch = ["playwright>=1.44.0"]
 # Picture embeddings for the learned score (``pictures.py``). Install the
 # CUDA torch/torchvision first on NVIDIA, so this does not pull CPU ones.
-pictures = ["open_clip_torch>=2.24"]
+# PyAV seeks all-intra files (ProRes) to one frame a second instead of
+# reading them whole.
+pictures = ["open_clip_torch>=2.24", "av>=12"]
 
 [project.scripts]
 videobrowser = "videobrowser.cli:main"

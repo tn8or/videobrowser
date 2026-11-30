@@ -139,3 +139,51 @@ def test_cli_has_pictures_command_and_scan_switch():
     assert args.cmd == "pictures" and args.date == ["2026-08-01"] and not args.force
     scan = build_parser().parse_args(["scan", "in", "-o", "out", "--no-pictures"])
     assert scan.no_pictures
+
+
+def test_embed_recording_seeks_all_intra_files_and_falls_back(monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from videobrowser import decode, pictures
+
+    class Model:
+        def encode(self, images):
+            return np.ones((len(images), 4), dtype=np.float32)
+
+        def looks(self, vecs):
+            return [{} for _ in vecs]
+
+    chapter = SimpleNamespace(path="a.mov", info=None, offset=100.0)
+    recording = SimpleNamespace(chapters=[chapter])
+    monkeypatch.setattr(decode, "keyframe_gap", lambda path: 0.04)
+    image = np.zeros((4, 4, 3), dtype=np.uint8)
+    monkeypatch.setattr(
+        decode, "seek_frames", lambda *a, **k: iter([decode.Frame(t, image) for t in (0.0, 1.0, 2.0)])
+    )
+    rows = pictures.embed_recording(recording, 0, Model())
+    assert [t for t, _, _ in rows] == [100.0, 101.0, 102.0]
+
+    def no_av(*a, **k):
+        raise ImportError("av")
+
+    used = []
+
+    class Whole:
+        def __init__(self, path, info, **kw):
+            used.append(kw["keyframes"])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def frames(self):
+            yield decode.Frame(0.0, image)
+
+    monkeypatch.setattr(decode, "seek_frames", no_av)
+    monkeypatch.setattr(decode, "FrameDecoder", Whole)
+    assert [t for t, _, _ in pictures.embed_recording(recording, 0, Model())] == [100.0]
+    assert used == [True]

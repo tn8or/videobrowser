@@ -34,6 +34,9 @@ BATCH = 32
 # Read only the keyframes when they are at most this far apart: a frame up
 # to this much off its second looks the same, and it halves what is read.
 KEYFRAME_GAP_S = 1.5
+# Every frame a keyframe (ProRes from Final Cut): seek to one frame a second
+# instead (``decode.seek_frames``, needs PyAV), which reads 1/25 of the file.
+INTRA_GAP_S = 0.1
 # CLIP's own temperature for zero-shot classification.
 LOGIT_SCALE = 100.0
 
@@ -216,6 +219,8 @@ def embed_recording(recording, rotation: int, model, max_side: int = 448) -> lis
     sampler = PictureSampler(model)
     for chapter in recording.chapters:
         gap = keyframe_gap(chapter.path)
+        if gap is not None and gap <= INTRA_GAP_S and _seeked(chapter, rotation, max_side, sampler):
+            continue
         keyframes = gap is not None and gap <= KEYFRAME_GAP_S
         with FrameDecoder(
             chapter.path, chapter.info, fps=1.0 / EVERY_S, max_side=max_side, rotation=rotation, keyframes=keyframes
@@ -223,3 +228,25 @@ def embed_recording(recording, rotation: int, model, max_side: int = 448) -> lis
             for frame in dec.frames():
                 sampler.add(chapter.offset + frame.t, frame.image)
     return sampler.finish()
+
+
+def _seeked(chapter, rotation: int, max_side: int, sampler: PictureSampler) -> bool:
+    """Feed *sampler* one frame a second of an all-intra *chapter* by
+    seeking (``decode.seek_frames``). False when PyAV is not installed or
+    cannot read the file before the first frame: the caller then decodes
+    it whole."""
+    from videobrowser.decode import seek_frames
+
+    fed = 0
+    try:
+        for frame in seek_frames(chapter.path, chapter.info, EVERY_S, max_side, rotation):
+            sampler.add(chapter.offset + frame.t, frame.image)
+            fed += 1
+    except ImportError:
+        return False
+    except Exception as exc:  # av.error.FFmpegError and friends
+        if not fed:
+            print(f"pictures: seeking {chapter.path} failed ({exc}); reading it whole")
+            return False
+        print(f"pictures: seeking {chapter.path} stopped after {fed} s ({exc})")
+    return True
