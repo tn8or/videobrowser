@@ -214,7 +214,8 @@ def seek_frames(path: Path, info: VideoInfo, every: float, max_side: int, rotati
     pre_w, pre_h = (height, width) if rotation % 180 else (width, height)
     with av.open(str(path)) as container:
         stream = container.streams.video[0]
-        stream.thread_type = "AUTO"
+        # Frame threads would decode several frames ahead of each seek.
+        stream.thread_type = "SLICE"
         tb = stream.time_base
         duration = info.duration or (float(container.duration) / av.time_base if container.duration else 0.0)
         t = 0.0
