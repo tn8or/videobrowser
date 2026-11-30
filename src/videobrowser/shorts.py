@@ -316,7 +316,7 @@ class DayData:
 @lru_cache(maxsize=4)
 def _picture_conn(path: str) -> sqlite3.Connection:
     """A read-only connection for ``DayData.pictures_between``, kept open."""
-    return sqlite3.connect(f"{Path(path).as_uri()}?mode=ro", uri=True, check_same_thread=False)
+    return sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, check_same_thread=False)
 
 
 def load_days(db: ScanDB, out_dir: Path) -> dict[str, DayData]:
