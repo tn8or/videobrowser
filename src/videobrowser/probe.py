@@ -134,7 +134,38 @@ def _fps(stream: dict[str, Any]) -> float:
     return 25.0
 
 
+# macOS writes a symlink on an SMB share as a small "XSym" file (Minshall-
+# French format): "XSym", the target's length, its MD5 and the target path.
+# Windows (and ffprobe) see a 1067-byte file that is no video.
+_XSYM_SIZE = 1067
+
+
+def symlink_stub_target(path: Path) -> str | None:
+    """The target of a macOS symlink stored on an SMB share, None when
+    *path* is not one."""
+    try:
+        if path.stat().st_size != _XSYM_SIZE:
+            return None
+        with path.open("rb") as f:
+            head = f.read(_XSYM_SIZE)
+    except OSError:
+        return None
+    lines = head.split(b"\n")
+    if len(lines) < 4 or lines[0] != b"XSym":
+        return None
+    try:
+        length = int(lines[1])
+    except ValueError:
+        return None
+    return lines[3][:length].decode("utf-8", errors="replace")
+
+
 def probe(path: Path) -> VideoInfo:
+    target = symlink_stub_target(Path(path))
+    if target is not None:
+        # Not a damaged video: a link to a file on the Mac that wrote it
+        # (often a Final Cut library's __AsyncCopying), which is not here.
+        raise ProbeError(f"a macOS symlink to {target}, not a video; the file it points to is on that Mac")
     data = ffprobe_json(path)
     video = next((s for s in data.get("streams") or [] if s.get("codec_type") == "video"), None)
     if video is None:
