@@ -17,8 +17,8 @@ the lap time. Three steps turn that into laps:
 
 Places are 0..1 along the lap from wherever the reference lap starts. A
 track's laps from other recordings and days are put on one scale by turning
-each reference lap to line up with the track's first one
-(``align_reference``); a GPS lap, where there is one, sets where the finish
+each reference lap to line up with an anchored one (``reference_match``,
+``spread_anchor``); a GPS lap, where there is one, sets where the finish
 line is on that scale.
 
 Vectors are centred on their recording before they are compared: what every
@@ -69,6 +69,10 @@ SKIP_COST = 0.08
 # A lap's start or end is fitted through the seconds within this many
 # places of it.
 FIT_PLACES = 8
+# A lap this close (s) to either end of its stint is not counted: on
+# 2026-06-06 the last lap of one recording came out 2-3 s quicker than all
+# the others and than RaceBox's best.
+EDGE_S = 10.0
 # Most places skipped in one second (the reference may be slower).
 MAX_STEP = 2
 
@@ -84,6 +88,9 @@ class Lap:
     match: float
     # Seconds from the lap's start to each of *marks* (``RecordingLaps.laps``).
     splits: list[float | None] = field(default_factory=list)
+    # Starts or ends within ``EDGE_S`` of its stint's ends, where the place
+    # has the pictures of one side only to go by.
+    edge: bool = False
 
     @property
     def time(self) -> float:
@@ -317,7 +324,8 @@ def laps_from_phase(
         for m in marks or []:
             hit = _crossing(t, phase, (k + m) * period + offset)
             splits.append(None if hit is None else round(hit[0] - a, 2))
-        laps.append(Lap(a, b, float(np.mean(match[ia : ib + 1])) if ib >= ia else 0.0, splits))
+        edge = a - float(t[0]) < EDGE_S or float(t[-1]) - b < EDGE_S
+        laps.append(Lap(a, b, float(np.mean(match[ia : ib + 1])) if ib >= ia else 0.0, splits, edge))
     return laps
 
 
@@ -716,7 +724,9 @@ def _valid(laps: list[Lap]) -> list[bool]:
     if not laps:
         return []
     median = float(np.median([lap.time for lap in laps]))
-    return [abs(lap.time - median) <= VALID_SHARE * median and lap.match >= MIN_LAP_MATCH for lap in laps]
+    return [
+        abs(lap.time - median) <= VALID_SHARE * median and lap.match >= MIN_LAP_MATCH and not lap.edge for lap in laps
+    ]
 
 
 def _gps_for(db, rid: str, chapters: str, read: bool) -> np.ndarray:
@@ -732,21 +742,46 @@ def _gps_for(db, rid: str, chapters: str, read: bool) -> np.ndarray:
     return np.asarray(rows, dtype=np.float64).reshape(-1, 3)
 
 
-def _moments_by_day(db, metas: dict[str, dict]) -> dict[str, list]:
+def _moments_by_day(db, metas: dict[str, dict], shifts: dict[str, float]) -> dict[str, list]:
     """Overtake and overtaken moments per day, the way the shorts find
-    them (``themes.find_moments``)."""
+    them (``themes.find_moments``), with the cameras' clocks lined up by
+    their laps (*shifts*, ``clock_shifts``): the hand-over from the front
+    camera to the rear one is a few seconds, the clocks can be 30 apart."""
     from videobrowser.themes import REAR_PROFILES, CamEvent, find_moments
 
+    copies = db.copies()
     events: dict[str, list] = {}
     for row in db.all_events():
-        meta = metas.get(row["recording_id"])
-        if meta is None or meta["start_utc"] is None:
+        rid = row["recording_id"]
+        meta = metas.get(rid)
+        if meta is None or meta["start_utc"] is None or rid in copies:
             continue
         facing = meta.get("facing") or ("rear" if meta["profile"] in REAR_PROFILES else "front")
         events.setdefault(meta["date_label"], []).append(
-            CamEvent(row["recording_id"], facing, row["type"], float(row["t_start"]), float(row["t_end"]), float(row["score"]), float(meta["start_utc"]))
+            CamEvent(
+                rid, facing, row["type"], float(row["t_start"]), float(row["t_end"]), float(row["score"]),
+                float(meta["start_utc"]) + shifts.get(rid, 0.0),
+            )
         )
     return {day: [m for m in find_moments(evs) if m.theme in ("overtake", "overtaken")] for day, evs in events.items()}
+
+
+def count_overtakes(results: list[RecordingResult], moments: dict[str, list], shifts: dict[str, float]) -> None:
+    """Fill each result's overtakes and overtaken per lap from *moments*."""
+    for res in results:
+        res.overtakes = [0] * len(res.laps)
+        res.overtaken = [0] * len(res.laps)
+        if res.start_utc is None:
+            continue
+        start = res.start_utc + shifts.get(res.recording_id, 0.0)
+        for mom in moments.get(res.day, []):
+            at = mom.utc_start - start
+            for i, lap in enumerate(res.laps):
+                if lap.start <= at < lap.end:
+                    if mom.theme == "overtake":
+                        res.overtakes[i] += 1
+                    else:
+                        res.overtaken[i] += 1
 
 
 def analyse(db, sessions_dir=None, gps: bool = True, log=print) -> tuple[dict[str, TrackInfo], list[RecordingResult]]:
@@ -786,7 +821,6 @@ def analyse(db, sessions_dir=None, gps: bool = True, log=print) -> tuple[dict[st
 
     tracks: dict[str, TrackInfo] = {}
     results: list[RecordingResult] = []
-    moments = _moments_by_day(db, metas)
     for track in sorted(set(track_of_day.values())):
         members = {rid: rec for rid, rec in recs.items() if track_of_day[day_of[rid]] == track}
         days = sorted({day_of[rid] for rid in members})
@@ -831,26 +865,21 @@ def analyse(db, sessions_dir=None, gps: bool = True, log=print) -> tuple[dict[st
                 place if rid in spread else None, src, laps, _valid(laps),
                 None if start is None else float(start),
             )
-            res.overtakes = [0] * len(laps)
-            res.overtaken = [0] * len(laps)
-            if start is not None:
-                for mom in moments.get(day_of[rid], []):
-                    at = mom.utc_start - float(start)
-                    for i, lap in enumerate(laps):
-                        if lap.start <= at < lap.end:
-                            if mom.theme == "overtake":
-                                res.overtakes[i] += 1
-                            else:
-                                res.overtaken[i] += 1
             results.append(res)
+    shifts: dict[str, float] = {}
+    for day in sorted({r.day for r in results}):
+        shifts.update(clock_shifts([r for r in results if r.day == day]))
+    count_overtakes(results, _moments_by_day(db, metas, shifts), shifts)
     _store(db, tracks, results)
     return tracks, results
 
 
 def _store(db, tracks: dict[str, TrackInfo], results: list[RecordingResult]) -> None:
+    """Replace the laps tables (all days are worked out together)."""
     conn = db.conn
+    for table in ("laps", "lap_recordings", "lap_tracks"):
+        conn.execute(f"DELETE FROM {table}")
     for res in results:
-        conn.execute("DELETE FROM laps WHERE recording_id = ?", (res.recording_id,))
         conn.execute(
             "INSERT OR REPLACE INTO lap_recordings(recording_id, date_label, track, period, mark, mark_place, mark_from) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (res.recording_id, res.day, res.track, res.period, res.mark, res.mark_place, res.mark_from),
