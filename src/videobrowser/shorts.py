@@ -286,6 +286,7 @@ class DayData:
     # (``pictures.py``), read per moment: all of a day's vectors would not
     # fit in memory comfortably.
     picture_db: Path | None = None
+    picture_model: str | None = None
     with_pictures: set = field(default_factory=set)
 
     def pictures_between(self, rid: str, t0: float, t1: float) -> list[tuple]:
@@ -356,9 +357,11 @@ def load_days(db: ScanDB, out_dir: Path) -> dict[str, DayData]:
 
     # One embedding space: recordings embedded with another --picture-model
     # count as without pictures.
-    for rid in db.recordings_with_pictures(model_in_use(db.picture_models())):
+    picture_model = model_in_use(db.picture_models())
+    for rid in db.recordings_with_pictures(picture_model):
         if rid in owner:
             owner[rid].picture_db = db.path
+            owner[rid].picture_model = picture_model
             owner[rid].with_pictures.add(rid)
     for rid, day in owner.items():
         rows = db.tracks(rid)
@@ -1273,6 +1276,8 @@ def _picture_features(m: Moment, day: DayData) -> dict:
     out = moment_picture(rows)
     if out:
         out["day"] = day.date_label
+        if getattr(day, "picture_model", None):
+            out["picture_model"] = day.picture_model
     return out
 
 
@@ -1421,6 +1426,46 @@ def learned_scores(moments: list[Moment], day: DayData, scorer, min_speed: float
         m.score = scorer.blend(p, rank[id(m)])
         m.why.append(f"learned score {p:.0%} (counts {scorer.weight:.0%})")
     return known
+
+
+def picture_tag_moments(moments: list[Moment], known: dict, scorer, left_out: list[Moment]) -> list[Moment]:
+    """Act on the quick tags the picture is sure of (``tags.py``, learned
+    with the score): a moment it calls the paddock or a bad picture with
+    ``tags.SURE`` or more goes to *left_out*, one it calls the wrong theme
+    goes to the mixed action shorts, as the rated tags do (``apply_tags``).
+    Own crashes and off-tracks, and moments a "crash seen" tag keeps, are
+    left alone. *known*: ``learned_scores``' result."""
+    from videobrowser.tags import LEAVE_OUT, SURE
+
+    tagset = getattr(getattr(scorer, "model", None), "tagset", None)
+    if tagset is None:
+        return moments
+    kept: list[Moment] = []
+    gone = moved = 0
+    for m in moments:
+        probs = tagset.predict(known[id(m)][0])
+        if m.keep or m.theme in ACTION_EXEMPT_THEMES:
+            kept.append(m)
+            continue
+        sure = [(t, probs[t]) for t in LEAVE_OUT if probs.get(t, 0.0) >= SURE]
+        if sure:
+            tag, p = sure[0]
+            m.why.append(f"left out: probably {tag} {p:.0%} (picture)")
+            left_out.append(m)
+            gone += 1
+            continue
+        p = probs.get(WRONG_THEME_TAG, 0.0)
+        if p >= SURE and m.theme not in ("action", "clip"):
+            m.why.append(f"was {m.theme}: probably wrong theme {p:.0%} (picture)")
+            m.theme = "action"
+            moved += 1
+        kept.append(m)
+    if gone or moved:
+        print(f"  picture tags: {gone} moment(s) left out, {moved} moved to action")
+    return kept
+
+
+WRONG_THEME_TAG = "wrong theme"
 
 
 def skip_low_scores(
@@ -1831,9 +1876,11 @@ def build_shorts(
     extra_angle: bool = True,
     finished: bool = False,
     path_map: list[tuple[str, str]] | None = None,
+    picture_tags: bool = True,
 ) -> dict[str, list[Path]]:
     """*finished*: also write each short as one .mp4 and a Final Cut
-    timeline (``cuts.py``; *path_map* for the latter). *corners*: add moments around the sharpest corners of the front
+    timeline (``cuts.py``; *path_map* for the latter). *picture_tags*: act on
+    the quick tags the picture is sure of (``picture_tag_moments``). *corners*: add moments around the sharpest corners of the front
     cameras (``corner_moments``). *ratings*: register the day's moments and their files in the local
     ratings database (``ratings.py``). *min_score* / *top* / *explore*:
     skip moments the learned score rates low (``learn.gate``)."""
@@ -1899,6 +1946,8 @@ def build_shorts(
         if any(tag_spans.values()):
             moments = apply_tags(moments, day, tag_spans)
         known = learned_scores(moments, day, scorer, min_speed)
+        if picture_tags:
+            moments = picture_tag_moments(moments, known, scorer, left_out)
         moments = skip_low_scores(moments, day, known, left_out, min_score, top, explore, min_speed)
         plans = plan_shorts(moments, max_seconds, max_action_shorts)
         day_dir = out_dir / "shorts" / label

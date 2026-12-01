@@ -646,6 +646,31 @@ Both join the model once half the votes carry them, by the same rule as the
 other features. The model then stores the voted moments' vectors (about 1 KB
 each) with its weights.
 
+### Quick tags from the picture
+
+`train` also learns the quick tags from the pictures (`tags.py`): for each tag
+with at least 20 tagged moments, a small logistic regression on the moments'
+picture vectors tells the tagged ones from the voted moments with no tag. A
+tag is used only when it scores an AUC of 0.75 or more on days it has not
+seen (whole days held out, as for the learned score); `train --explain`
+lists every tag with its counts and AUC. On the first 325 votes: paddock
+0.97, wrong theme 0.90, boring 0.83 (used); great 0.42 (not); bad picture,
+wrong camera and not together have too few tags yet.
+
+The tags that are used then:
+
+- are inputs of the learned score (`tag_paddock`, ...), a voted moment's own
+  value coming from a tag model that did not see its day;
+- make `shorts` leave out a moment the picture calls the paddock (or a bad
+  picture) with 90% or more, and move one it calls the wrong theme with 90%
+  or more to the mixed action shorts, with the reason in `klip.txt`
+  ("left out: probably paddock 96% (picture)"). Own crashes and off-tracks
+  are never touched. `--no-picture-tags` turns this off;
+- show on the rating page under "why", e.g. "probably paddock 87% (picture)".
+
+The picture tells that a theme is wrong, not which one is right (the tags do
+not say that either), so a wrong theme is never turned into another theme.
+
 ### Skipping low scorers
 
 `shorts`, `horizontals` and `verticals` take:
