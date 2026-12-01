@@ -405,22 +405,23 @@ def novelty(moments: list[dict]) -> dict[str, float]:
     (``pictures.py``). Empty without voted pictures."""
     import numpy as np
 
-    from videobrowser.pictures import unit, unpack
+    from videobrowser.pictures import model_in_use, unit, unpack
+    from videobrowser.tags import picture_model
 
-    def vec(m: dict):
-        pic = (m.get("features") or {}).get("picture")
-        return unit(unpack(pic)) if pic else None
-
-    voted = [v for m in moments if m["vote"] != 0 and (v := vec(m)) is not None]
-    if not voted:
+    pictured = [m for m in moments if (m.get("features") or {}).get("picture")]
+    # One embedding space: the picture model most voted moments came from;
+    # vectors of another model are not compared, even at the same length.
+    model = model_in_use({m["key"]: picture_model(m["features"]) for m in pictured if m["vote"] != 0})
+    if model is None:
         return {}
-    known = np.stack(voted)
-    out = {}
-    for m in moments:
-        v = vec(m)
-        if v is not None and v.shape[0] == known.shape[1]:
-            out[m["key"]] = float(np.clip(1.0 - (known @ v).max(), 0.0, 1.0))
-    return out
+    vecs = {m["key"]: unit(unpack(m["features"]["picture"])) for m in pictured if picture_model(m["features"]) == model}
+    voted = [vecs[m["key"]] for m in pictured if m["vote"] != 0 and m["key"] in vecs]
+    sizes = [v.shape[0] for v in voted]
+    size = max(set(sizes), key=lambda n: (sizes.count(n), n))
+    known = np.stack([v for v in voted if v.shape[0] == size])
+    return {
+        key: float(np.clip(1.0 - (known @ v).max(), 0.0, 1.0)) for key, v in vecs.items() if v.shape[0] == size
+    }
 
 
 def compared_pairs(db: RatingsDB) -> set[frozenset]:

@@ -222,10 +222,19 @@ class Refs:
     y: np.ndarray
     w: np.ndarray
     days: list
+    # The picture model the vectors come from (``tags.picture_model``): a
+    # moment's vector from another model is another space, even at the same
+    # length, and gets no looks_liked. None (models stored before): any.
+    picture_model: str | None = None
 
     @classmethod
     def build(cls, feats: list[dict], y: np.ndarray, w: np.ndarray) -> Refs | None:
+        from videobrowser.pictures import model_in_use
+        from videobrowser.tags import picture_model
+
         keep = [i for i, f in enumerate(feats) if f.get("picture")]
+        model = model_in_use({str(i): picture_model(feats[i]) for i in keep})
+        keep = [i for i in keep if picture_model(feats[i]) == model]
         if not keep:
             return None
         found = {i: _unit(unpack(feats[i]["picture"])) for i in keep}
@@ -237,7 +246,7 @@ class Refs:
         if len(keep) < KNN_MIN or len({float(y[i]) for i in keep}) < 2:
             return None
         vecs = np.stack([found[i] for i in keep])
-        return cls(vecs, y[keep].astype(float), w[keep].astype(float), [feats[i].get("day") for i in keep])
+        return cls(vecs, y[keep].astype(float), w[keep].astype(float), [feats[i].get("day") for i in keep], model)
 
     def looks_liked(self, features: dict) -> float | None:
         """Weighted up share of the ``KNN_K`` most alike voted moments from
@@ -245,6 +254,11 @@ class Refs:
         only its own picture), pulled towards the overall up rate."""
         if not features.get("picture"):
             return None
+        if self.picture_model is not None:
+            from videobrowser.tags import picture_model
+
+            if picture_model(features) != self.picture_model:
+                return None
         v = _unit(unpack(features["picture"]))
         if v.shape[0] != self.vecs.shape[1]:
             return None
@@ -262,13 +276,16 @@ class Refs:
     def to_json(self) -> dict:
         from videobrowser.pictures import pack
 
-        return {"vecs": [pack(v) for v in self.vecs], "y": self.y.tolist(), "w": self.w.tolist(), "days": self.days}
+        return {
+            "vecs": [pack(v) for v in self.vecs], "y": self.y.tolist(), "w": self.w.tolist(), "days": self.days,
+            "picture_model": self.picture_model,
+        }
 
     @classmethod
     def from_json(cls, data: dict) -> Refs:
         return cls(
             np.stack([unpack(v) for v in data["vecs"]]), np.array(data["y"], dtype=float),
-            np.array(data["w"], dtype=float), list(data["days"]),
+            np.array(data["w"], dtype=float), list(data["days"]), data.get("picture_model"),
         )
 
 

@@ -271,3 +271,21 @@ def test_train_reads_comparisons_from_the_db(tmp_path):
     assert result["pairs"] == 2
     assert [c.target for c in learn.comparison_set(db)] == [1.0, 0.5]
     db.close()
+
+
+def test_looks_liked_uses_one_picture_model_even_at_the_same_length():
+    from videobrowser.pictures import DEFAULT_MODEL, pack
+
+    rng = np.random.default_rng(2)
+    feats = [{"picture": pack(rng.normal(0, 1, 8)), "day": f"d{i % 3}"} for i in range(30)]
+    feats += [{"picture": pack(rng.normal(0, 1, 8)), "day": "d9", "picture_model": "other:w"} for _ in range(5)]
+    y = np.array([float(i % 2) for i in range(35)])
+    refs = learn.Refs.build(feats, y, np.ones(35))
+    assert refs.picture_model == DEFAULT_MODEL and refs.vecs.shape == (30, 8)
+    query = {"picture": pack(rng.normal(0, 1, 8)), "day": "d1"}
+    assert refs.looks_liked(query) is not None
+    assert refs.looks_liked({**query, "picture_model": "other:w"}) is None
+    back = learn.Refs.from_json(refs.to_json())
+    assert back.picture_model == DEFAULT_MODEL and back.looks_liked({**query, "picture_model": "other:w"}) is None
+    old = learn.Refs.from_json({k: v for k, v in refs.to_json().items() if k != "picture_model"})
+    assert old.picture_model is None and old.looks_liked(query) is not None  # models stored before still work

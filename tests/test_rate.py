@@ -5,6 +5,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from videobrowser.cli import main
@@ -532,3 +533,20 @@ def test_a_skipped_pair_is_not_asked_again_while_the_server_runs(server):
     db = RatingsDB.open(Path(os.environ["VIDEOBROWSER_RATINGS"]))
     assert db.stats()["pairs"] == 0  # a skip is not an answer
     db.close()
+
+
+def test_novelty_compares_only_vectors_of_one_picture_model():
+    from videobrowser.pictures import pack
+    from videobrowser.rate import novelty
+
+    e4, e8 = np.eye(4), np.eye(8)
+    moments = [
+        {"key": "v1", "vote": 1, "features": {"picture": pack(e4[0])}},
+        {"key": "v2", "vote": -1, "features": {"picture": pack(e4[1])}},
+        {"key": "wide", "vote": 1, "features": {"picture": pack(e8[0]), "picture_model": "big:weights"}},
+        {"key": "same", "vote": 1, "features": {"picture": pack(e4[2]), "picture_model": "other:weights"}},
+        {"key": "c", "vote": 0, "features": {"picture": pack(e4[0])}},
+        {"key": "c_other", "vote": 0, "features": {"picture": pack(e4[0]), "picture_model": "other:weights"}},
+    ]
+    found = novelty(moments)  # used to crash stacking 4- and 8-wide vectors
+    assert found["c"] == pytest.approx(0.0) and set(found) == {"v1", "v2", "c"}
