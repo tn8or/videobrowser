@@ -806,3 +806,32 @@ def test_add_angles_puts_the_front_cameras_view_after_a_rear_only_moment(monkeyp
     # Not when the front camera does not cover the seconds.
     (m,) = shorts.add_angles([moment(lo=595.0, hi=603.0)], day)
     assert len(m.segments) == 1
+
+
+def test_collect_short_finished_renders_and_maps_chapters(tmp_path, monkeypatch):
+    import videobrowser.cuts as cuts
+    import videobrowser.shorts as shorts
+    from videobrowser.sync import CameraClock, ChapterRef
+
+    chapters = [ChapterRef(Path("GX010001.MP4"), 0.0, 60.0), ChapterRef(Path("GX020001.MP4"), 60.0, 60.0)]
+    day = shorts.DayData("2026-08-01", {"A": CameraClock("A", 1000.0, 120.0, chapters)}, {"A": "cockpit"}, {"A": 180}, [], [])
+    monkeypatch.setattr(shorts, "_from_source", lambda d, segment, dest: dest.write_bytes(b"clip") or dest)
+    rendered, timelines = [], []
+    monkeypatch.setattr(cuts, "render_short", lambda pieces, dest: rendered.append((pieces, dest)) or dest)
+    monkeypatch.setattr(
+        cuts, "write_fcpxml", lambda name, pieces, dest, path_map=None: timelines.append((name, pieces, dest))
+    )
+    plan = shorts.ShortPlan("action-01", "action", [_moment("action", t, 5, 1.0) for t in (10, 58)])
+    out = shorts.collect_short(plan, day, tmp_path / "action-01", finished=True)
+    pieces, dest = rendered[0]
+    assert dest == out / "action-01.mp4"
+    assert [(p.path.parent, p.start, p.duration) for p in pieces] == [(out, 0.0, 5.0), (out, 0.0, 5.0)]
+    name, originals, xml = timelines[0]
+    assert (name, xml) == ("action-01", out / "action-01.fcpxml")
+    # The second moment crosses into the next chapter file.
+    assert [(p.path.name, p.start, p.duration, p.rotation) for p in originals] == [
+        ("GX010001.MP4", 10.0, 5.0, 180),
+        ("GX010001.MP4", 58.0, 2.0, 180),
+        ("GX020001.MP4", 0.0, 3.0, 180),
+    ]
+    assert "action-01.fcpxml" in (out / "klip.txt").read_text()

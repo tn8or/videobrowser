@@ -341,6 +341,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Clips cut from the GoPro files at once (default: CPU threads / 4, at most 4)",
     )
     shorts.add_argument(
+        "--render",
+        action="store_true",
+        help="Also write each short as one finished 9:16 .mp4 and a Final Cut timeline (.fcpxml)",
+    )
+    shorts.add_argument(
+        "--fcp-path-map",
+        action="append",
+        default=[],
+        metavar="FROM=TO",
+        help=r"Rewrite a path prefix in the .fcpxml, e.g. '\\nas\share=/Volumes/share' (repeatable)",
+    )
+    shorts.add_argument(
         "--sessions-dir",
         type=Path,
         default=None,
@@ -418,6 +430,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def shorts_cmd(args: argparse.Namespace) -> int:
     from videobrowser.exports import default_jobs
+    from videobrowser.cuts import parse_path_map
     from videobrowser.shorts import build_shorts
 
     out = args.out.expanduser().resolve()
@@ -443,6 +456,8 @@ def shorts_cmd(args: argparse.Namespace) -> int:
         explore=args.explore,
         corners=not args.no_corners,
         extra_angle=not args.no_extra_angle,
+        finished=args.render,
+        path_map=parse_path_map(args.fcp_path_map),
     )
     return 0
 
