@@ -130,12 +130,16 @@ class PictureModel:
         self.size = int(size[0] if isinstance(size, (tuple, list)) else size)
         self.mean = np.array(cfg.get("mean", (0.48145466, 0.4578275, 0.40821073)), dtype=np.float32)
         self.std = np.array(cfg.get("std", (0.26862954, 0.26130258, 0.27577711)), dtype=np.float32)
-        tokenizer = open_clip.get_tokenizer(name)
-        texts = [t for pair in LOOKS.values() for t in pair]
+        self._tokenizer = open_clip.get_tokenizer(name)
+        self.text = self.encode_text([t for pair in LOOKS.values() for t in pair])
+
+    def encode_text(self, texts: list[str]) -> np.ndarray:
+        """Unit vectors of *texts*, in the pictures' space (``search``)."""
+        torch = self._torch
         with torch.no_grad():
-            enc = model.encode_text(tokenizer(texts).to(device)).float()
+            enc = self.model.encode_text(self._tokenizer(texts).to(self.device)).float()
             enc = enc / enc.norm(dim=-1, keepdim=True)
-        self.text = enc.cpu().numpy()
+        return enc.cpu().numpy()
 
     def _prepare(self, image: np.ndarray) -> np.ndarray:
         import cv2

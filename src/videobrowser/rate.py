@@ -179,6 +179,21 @@ def list_moments(
     return out
 
 
+_text_model = None
+
+
+def _text_vector(text: str):
+    """*text* in the pictures' space, the model loaded on the first search
+    (None without the pictures extra)."""
+    global _text_model
+    if _text_model is None:
+        from videobrowser.pictures import DEFAULT_MODEL, load_model
+        from videobrowser.pipeline import pick_device
+
+        _text_model = load_model(DEFAULT_MODEL, pick_device("auto")) or False
+    return _text_model.encode_text([text])[0] if _text_model else None
+
+
 def _tagset(db: RatingsDB):
     """The quick-tag models of the learned score in use (``tags.py``), None
     before there are any."""
@@ -610,6 +625,20 @@ class _Handler(BaseHTTPRequestHandler):
                     self._send_json(draw_pairs(found, compared_pairs(db) | self.skipped))
                 finally:
                     db.close()
+            elif url.path == "/api/search":
+                db = self._db()
+                try:
+                    text = (q.get("q") or "").strip()[:200]
+                    found = list_moments(db, day=q.get("day") or None, theme=q.get("theme") or None, under=self.under)
+                    if not text:
+                        self._send_json(found)
+                    else:
+                        from videobrowser.search import rank_moments
+
+                        vec = _text_vector(text)
+                        self._send_json(rank_moments(found, vec)[:100] if vec is not None else [])
+                finally:
+                    db.close()
             elif url.path == "/api/moments":
                 db = self._db()
                 try:
@@ -877,6 +906,8 @@ body.pairs #votebtns,body.pairs #navbtns,body.pairs #tags{display:none}
     <option value="pairs">A vs B: which is better (pairs the model is least sure of)</option>
   </select>
   <label><input type="checkbox" id="unrated" checked> Unrated only</label>
+  <input id="search" type="search" placeholder="Search the pictures, e.g. rider in the gravel" size="34"
+    title="Describe what the picture shows; Enter searches, empty goes back">
   <span id="stats"></span>
 </header>
 <main>
@@ -923,6 +954,7 @@ async function init() {
   tags = f.tags;
   showStats(f.stats);
   for (const id of ['day', 'theme', 'order', 'unrated']) $(id).onchange = load;
+  $('search').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); load(); e.target.blur(); } };
   $('up').onclick = () => vote(1);
   $('down').onclick = () => vote(-1);
   $('next').onclick = () => go(1);
@@ -939,10 +971,13 @@ async function load() {
   const p = new URLSearchParams({day: $('day').value, theme: $('theme').value,
     order: $('order').value, unrated: $('unrated').checked ? '1' : ''});
   const mine = ++loading;
+  const text = $('search').value.trim();
   document.body.classList.toggle('pairs', pairMode());
-  const got = await getJSON((pairMode() ? '/api/pairs?' : '/api/moments?') + p);
+  if (text) { p.set('q', text); $('stats').textContent = 'searching...'; }
+  const got = await getJSON((text ? '/api/search?' : pairMode() ? '/api/pairs?' : '/api/moments?') + p);
   if (mine !== loading) return;  // the choice changed while this one loaded
   list = got;
+  if (text) $('stats').textContent = `${list.length} moment(s) for "${text}", best match first`;
   i = 0;
   $('unrated').disabled = rounds();
   $('roundend').hidden = true;
@@ -1105,7 +1140,8 @@ function show() {
   const score = m.model_score != null ? `model ${(m.model_score * 100).toFixed(0)}%` :
     (m.score != null ? `score ${m.score.toFixed(2)}` : '');
   $('sub').textContent = `${m.day} · ${m.recording} @ ${m.t_start.toFixed(0)} s · ${score}` +
-    (m.also_at && m.also_at.length ? ` · same footage: ${m.also_at.join(', ')}` : '');
+    (m.also_at && m.also_at.length ? ` · same footage: ${m.also_at.join(', ')}` : '') +
+    (m.search != null ? ` · search match ${m.search.toFixed(3)}` : '');
   $('why').innerHTML = '';
   for (const w of m.why) { const li = document.createElement('li'); li.textContent = w; $('why').appendChild(li); }
   if (!m.why.length) $('why').innerHTML = '<li class="dim">not recorded</li>';

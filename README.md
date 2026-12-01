@@ -683,6 +683,23 @@ Both join the model once half the votes carry them, by the same rule as the
 other features. The model then stores the voted moments' vectors (about 1 KB
 each) with its weights.
 
+### Searching the pictures
+
+```bash
+videobrowser search "a motorcycle lying on its side in the gravel" -o OUT
+videobrowser search "two motorcycles side by side in a corner" -o OUT --date 2025-06-29 --top 10
+```
+
+The picture model also reads text, so a description is compared with every
+stored second of footage (`search.py`). Each hit is one stretch of footage
+(hits closer than 8 s count once), with its day, recording, time and the
+moment it lies in when there is one (and your vote on it). Copies
+(`videobrowser copies`) are not searched. Describe what the picture shows,
+not what it means: "a motorcycle lying in the grass by the barrier" finds a
+crash, "a great overtake" finds little. The rating page has the same search
+in its header: Enter ranks the page's moments by how well their picture
+matches, empty goes back.
+
 ### Quick tags from the picture
 
 `train` also learns the quick tags from the pictures (`tags.py`): for each tag

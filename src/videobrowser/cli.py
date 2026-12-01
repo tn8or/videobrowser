@@ -267,6 +267,15 @@ def build_parser() -> argparse.ArgumentParser:
         "combine with --set to start over",
     )
 
+    search_p = sub.add_parser(
+        "search", help="Find footage by describing it, e.g. \"two motorcycles side by side in a corner\""
+    )
+    search_p.add_argument("text", help="What the picture shows, in plain English")
+    search_p.add_argument("-o", "--out", type=Path, required=True, help="Scan output directory")
+    search_p.add_argument("--top", type=int, default=20, help="How many hits (default 20)")
+    search_p.add_argument("--date", action="append", default=[], metavar="YYYY-MM-DD", help="Only this day (repeatable)")
+    search_p.add_argument("--device", default="auto", help="auto | cuda | mps | cpu")
+
     copies_p = sub.add_parser(
         "copies",
         help="Find recordings that are copies of another (same footage in another folder) from the pictures",
@@ -542,6 +551,41 @@ def facing_cmd(args: argparse.Namespace) -> int:
     finally:
         db.close()
     print("next: videobrowser verticals --force / shorts -o " + str(out))
+    return 0
+
+
+def search_cmd(args: argparse.Namespace) -> int:
+    from videobrowser.pictures import DEFAULT_MODEL, load_model, model_in_use
+    from videobrowser.ratings import RatingsDB
+    from videobrowser.search import search
+
+    out = args.out.expanduser().resolve()
+    if not (out / "scan.sqlite").exists():
+        print(f"no scan.sqlite in {out}", file=sys.stderr)
+        return 1
+    db = ScanDB.open(out / "scan.sqlite")
+    ratings = RatingsDB.open()
+    try:
+        spec = model_in_use(db.picture_models())
+        if spec is None:
+            print("no pictures yet: run videobrowser pictures -o " + str(out), file=sys.stderr)
+            return 1
+        model = load_model(spec or DEFAULT_MODEL, pick_device(args.device))
+        if model is None:
+            return 1
+        text = model.encode_text([args.text])[0]
+        hits = search(db, ratings, text, spec, top=args.top, dates=args.date or None)
+    finally:
+        db.close()
+        ratings.close()
+    print(f'search: "{args.text}", {len(hits)} hit(s), best first')
+    for i, h in enumerate(hits, 1):
+        m = h.moment
+        where = ""
+        if m:
+            vote = {1: ", voted up", -1: ", voted down"}.get(m["vote"], "")
+            where = f"  [{m['theme']} moment {m['t_start']:.0f}-{m['t_end']:.0f} s{vote}]"
+        print(f"{i:3d}. {h.score:.3f}  {h.date_label}  {h.recording_id} @ {h.t:.0f} s{where}")
     return 0
 
 
@@ -995,6 +1039,8 @@ def main(argv: list[str] | None = None) -> int:
         return shorts_cmd(args)
     if args.cmd == "facing":
         return facing_cmd(args)
+    if args.cmd == "search":
+        return search_cmd(args)
     if args.cmd == "copies":
         return copies_cmd(args)
     if args.cmd == "pictures":
