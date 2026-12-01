@@ -450,7 +450,23 @@ def scan_recording(
 
     meta = recording.chapters[0].info.rotation if recording.chapters else 0
     samples = _sample_frames(recording, config.max_side, rotation=meta)
-    if config.profile == "auto":
+    mapped = config.camera_map.lookup(recording.recording_id, recording.chapters[0].path.stem) if (
+        config.profile == "auto" and config.camera_map is not None and recording.chapters
+    ) else None
+    if mapped:
+        # --map wins over the guess; "cockpit@180" also sets the turn, a bare
+        # name keeps the file's own.
+        profile = resolve_profile(None, config.camera_map, recording.recording_id,
+                                  recording.chapters[0].path.stem, meta, None)
+        if "@" not in mapped:
+            profile = replace(profile, rotation=meta)
+        print(
+            f"{position}{recording.recording_id}  profile={profile.name}  "
+            f"rot={profile.rotation} (camera map)  ego={profile.ego_side}  "
+            f"{recording.duration:.1f}s  chapters={len(recording.chapters)}  "
+            f"pipelines={','.join(profile.pipelines)}"
+        )
+    elif config.profile == "auto":
         profile = guess_profile_from_samples(samples)
         visual = profile.rotation
         profile = replace(profile, rotation=(meta + visual) % 360)
