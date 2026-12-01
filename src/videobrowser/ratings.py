@@ -109,6 +109,18 @@ CREATE TABLE IF NOT EXISTS votes (
 );
 CREATE INDEX IF NOT EXISTS votes_by_clip ON votes(clip_key, voted_at);
 
+-- Append-only A-vs-B comparisons from the rating page's pair mode: result
+-- 1 when moment a is the better one, -1 when b is, 0 when they are equal.
+CREATE TABLE IF NOT EXISTS comparisons (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    a TEXT NOT NULL,
+    b TEXT NOT NULL,
+    result INTEGER NOT NULL,
+    machine_id TEXT NOT NULL,
+    compared_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS comparisons_by_pair ON comparisons(a, b);
+
 CREATE TABLE IF NOT EXISTS models (
     version INTEGER PRIMARY KEY AUTOINCREMENT,
     trained_at TEXT NOT NULL,
@@ -415,6 +427,36 @@ class RatingsDB:
                 counts[0] += 1
         return {theme: (a, b) for theme, (a, b) in out.items()}
 
+    # --- comparisons ------------------------------------------------------
+
+    def compare(self, a: str, b: str, result: int) -> int:
+        """Store that moment *a* is better than *b* (*result* 1), worse (-1)
+        or as good (0). Returns the row id."""
+        if result not in (-1, 0, 1):
+            raise ValueError(f"result must be -1, 0 or 1, not {result!r}")
+        if a == b:
+            raise ValueError("a moment cannot be compared with itself")
+        for key in (a, b):
+            if self.clip(key) is None:
+                raise KeyError(key)
+        cur = self.conn.execute(
+            "INSERT INTO comparisons(a, b, result, machine_id, compared_at) VALUES (?, ?, ?, ?, ?)",
+            (a, b, result, self.machine_id, _now()),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def comparisons(self) -> list[sqlite3.Row]:
+        """Every comparison whose two moments are both known, oldest first."""
+        return self.conn.execute(
+            """
+            SELECT x.* FROM comparisons x
+            WHERE EXISTS (SELECT 1 FROM clips WHERE clip_key = x.a)
+              AND EXISTS (SELECT 1 FROM clips WHERE clip_key = x.b)
+            ORDER BY x.compared_at, x.id
+            """
+        ).fetchall()
+
     def stats(self) -> dict[str, int]:
         latest = self.conn.execute(
             """
@@ -429,6 +471,7 @@ class RatingsDB:
             "moments": self.conn.execute("SELECT COUNT(*) FROM clips").fetchone()[0],
             "up": sum(1 for r in latest if r["vote"] > 0),
             "down": sum(1 for r in latest if r["vote"] < 0),
+            "pairs": self.conn.execute("SELECT COUNT(*) FROM comparisons").fetchone()[0],
         }
 
 
