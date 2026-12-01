@@ -709,6 +709,41 @@ crash, "a great overtake" finds little. The rating page has the same search
 in its header: Enter ranks the page's moments by how well their picture
 matches, empty goes back.
 
+### Laps from the picture
+
+```bash
+videobrowser laps -o OUT                 # laps.json, and the laps tables in scan.sqlite
+videobrowser laps -o OUT --date 2026-08-14 --cut   # also cut the day's best lap from every camera
+```
+
+No GPS needed: a lap is the same track seen again, so a recording's
+pictures (`videobrowser pictures`) repeat with the lap time (`laps.py`).
+Each on-track second is matched to a place on one reference lap of that
+recording, and a lap ends where the place wraps round. Parked and pit-lane
+stretches (pictures that do not change) are left out.
+
+- **Track per day**: days whose lap times agree and whose reference laps
+  look alike are one track. RaceBox `.vbo` sessions (`--sessions-dir`) name
+  it (their `Venue`); without them the tracks are "track 1", "track 2".
+- **Finish line and corners**: where a recording has GoPro GPS and the
+  track's RaceBox start line is known, the finish line is put on its laps,
+  and from there on every recording of the track whose reference lap lines
+  up with it. Corners are where the GPS heading turns fastest. Without GPS
+  on a track, laps start at a lap mark shared by its recordings and are
+  split in thirds. `--no-gps` skips reading GPS.
+- **Best lap**: per day the fastest lap within 12 % of its recording's
+  median, timed by every camera that filmed it (their clocks lined up by the
+  lap times they share). `--cut` writes it to `OUT/best_laps/<day>/`.
+- **Overtakes per lap**: the shorts' overtake and overtaken moments
+  (front camera hands a rider to the rear one) counted per lap.
+
+Checked on 20 recordings with GoPro GPS at Knutstorp (2025-2026): 69 of 74
+laps found, lap time 0.56 s off in the median and under 1.8 s for 9 in 10.
+Against RaceBox's best lap of the day: within 0.2 s on 5 of 10 days, 0.6 s
+quicker on 2 (an error here, or a session RaceBox did not log), and 1-3 s
+slower on 3 (RaceBox's best lap is likely not on video). All 10 days with laps landed on the right track (Knutstorp,
+Anderstorp).
+
 ### Leftover rows
 
 `videobrowser cleanup -o OUT --dry-run` lists the rows in `scan.sqlite` left
