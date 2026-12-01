@@ -296,6 +296,12 @@ def build_parser() -> argparse.ArgumentParser:
     proxies_p.add_argument("--date", action="append", default=[], metavar="YYYY-MM-DD", help="Only this day (repeatable)")
     proxies_p.add_argument("--jobs", type=int, default=2, help="Files made at once (default 2)")
 
+    cleanup_p = sub.add_parser(
+        "cleanup", help="List rows in scan.sqlite left over from earlier scans (overlays, old unknown copies)"
+    )
+    cleanup_p.add_argument("-o", "--out", type=Path, required=True, help="Scan output directory")
+    cleanup_p.add_argument("--dry-run", action="store_true", help="Only list them (the only mode for now)")
+
     copies_p = sub.add_parser(
         "copies",
         help="Find recordings that are copies of another (same footage in another folder) from the pictures",
@@ -698,6 +704,31 @@ def proxies_cmd(args: argparse.Namespace) -> int:
         list(pool.map(one, todo))
     total = sum(p.stat().st_size for p in folder.glob("*.mp4")) / 1e9 if folder.is_dir() else 0.0
     print(f"proxies: done, {total:.1f} GB in {folder}; scan and pictures read them from now on")
+    return 0
+
+
+def cleanup_cmd(args: argparse.Namespace) -> int:
+    from videobrowser.cleanup import find_stale
+
+    out = args.out.expanduser().resolve()
+    if not (out / "scan.sqlite").exists():
+        print(f"no scan.sqlite in {out}", file=sys.stderr)
+        return 1
+    db = ScanDB.open(out / "scan.sqlite")
+    try:
+        stale = find_stale(db)
+    finally:
+        db.close()
+    for kind in ("overlay", "old unknown"):
+        group = [s for s in stale if s.kind == kind]
+        total: dict[str, int] = {}
+        for s in group:
+            for table, n in s.rows.items():
+                total[table] = total.get(table, 0) + n
+        print(f"{kind}: {len(group)} recording(s); rows " + ", ".join(f"{t} {n}" for t, n in sorted(total.items())))
+        for s in group:
+            print(f"  {s.date_label}  {s.recording_id}: {s.why}")
+    print("nothing deleted" + ("" if args.dry_run else " (deleting is not offered yet; --dry-run lists the same)"))
     return 0
 
 
@@ -1163,6 +1194,8 @@ def main(argv: list[str] | None = None) -> int:
         return profiles_cmd(args)
     if args.cmd == "proxies":
         return proxies_cmd(args)
+    if args.cmd == "cleanup":
+        return cleanup_cmd(args)
     if args.cmd == "copies":
         return copies_cmd(args)
     if args.cmd == "pictures":

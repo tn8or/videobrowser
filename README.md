@@ -709,6 +709,15 @@ crash, "a great overtake" finds little. The rating page has the same search
 in its header: Enter ranks the page's moments by how well their picture
 matches, empty goes back.
 
+### Leftover rows
+
+`videobrowser cleanup -o OUT --dry-run` lists the rows in `scan.sqlite` left
+over from earlier scans, with how many rows each has per table: overlays
+(RaceBox's data overlay rendered with an alpha channel, which scan now skips,
+but whose picture vectors are still stored) and "unknown" recordings whose
+file was scanned again on its real day. It deletes nothing; there is no
+option for that yet.
+
 ### Local proxies
 
 ```bash
