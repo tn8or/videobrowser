@@ -131,7 +131,11 @@ def decode_frames(
     src_height: int,
     rotation: int = 0,
 ) -> list[np.ndarray]:
-    """*count* consecutive scaled BGR frames from t seconds on (fewer near the end)."""
+    """*count* consecutive scaled BGR frames from t seconds on (fewer near
+    the end), from the local proxy when there is one (``proxies``)."""
+    from videobrowser.proxies import proxy_for
+
+    path = proxy_for(Path(path))
     width, height = scaled_size(src_width, src_height, max_side, rotation)
     expected = width * height * 3
 
@@ -250,8 +254,11 @@ class FrameDecoder:
         keyframes: bool = False,
     ) -> None:
         """*start* (s) seeks first; frame times then count from it.
-        *keyframes*: read only the keyframes (``keyframe_gap``)."""
-        self.path = path
+        *keyframes*: read only the keyframes (``keyframe_gap``). A local
+        proxy of *path* is read instead when there is one (``proxies``)."""
+        from videobrowser.proxies import proxy_for
+
+        self.path = proxy_for(Path(path))
         self.keyframes = keyframes
         self.start = max(0.0, start)
         self.info = info

@@ -263,8 +263,16 @@ def embed_recording(recording, rotation: int, model, max_side: int = 448) -> lis
     (``videobrowser pictures``, for scans made before pictures existed)."""
     from videobrowser.decode import FrameDecoder, keyframe_gap
 
+    from videobrowser.proxies import proxy_for
+
     sampler = PictureSampler(model)
     for chapter in recording.chapters:
+        if proxy_for(chapter.path) != chapter.path:
+            # A local proxy: reading it whole is quick (FrameDecoder picks it).
+            with FrameDecoder(chapter.path, chapter.info, fps=1.0 / EVERY_S, max_side=max_side, rotation=rotation) as dec:
+                for frame in dec.frames():
+                    sampler.add(chapter.offset + frame.t, frame.image)
+            continue
         gap = keyframe_gap(chapter.path)
         if gap is not None and gap <= INTRA_GAP_S and _seeked(chapter, rotation, max_side, sampler):
             continue

@@ -700,6 +700,21 @@ crash, "a great overtake" finds little. The rating page has the same search
 in its header: Enter ranks the page's moments by how well their picture
 matches, empty goes back.
 
+### Local proxies
+
+```bash
+videobrowser proxies -o OUT            # every recording; --date for one day, --jobs N at once
+```
+
+Scan and `pictures` look at 640-pixel frames but read every 4K file whole,
+often from a NAS at ~100 MB/s. `proxies` makes, once per chapter file, a copy
+at most 640 px on its long side under `OUT/proxies` (H.264, NVENC when there
+is one, a keyframe a second, no sound; about 1/30 of the original). From then
+on scan and `pictures` decode the proxy where there is one. GoPro telemetry
+and sound are still read from the original, and everything a person watches
+(verticals, horizontals, shorts, `--render`) is still cut from the original.
+Copies (`videobrowser copies`) and overlays with an alpha channel get none.
+
 ### Checking the camera profiles
 
 `videobrowser profiles -o OUT` compares each recording's camera profile with

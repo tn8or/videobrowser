@@ -289,6 +289,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Add a map entry by hand, e.g. trackday_GX-1434=cockpit@0 (repeatable)",
     )
 
+    proxies_p = sub.add_parser(
+        "proxies", help="Make small local copies of the footage that scan and pictures read instead"
+    )
+    proxies_p.add_argument("-o", "--out", type=Path, required=True, help="Scan output directory")
+    proxies_p.add_argument("--date", action="append", default=[], metavar="YYYY-MM-DD", help="Only this day (repeatable)")
+    proxies_p.add_argument("--jobs", type=int, default=2, help="Files made at once (default 2)")
+
     copies_p = sub.add_parser(
         "copies",
         help="Find recordings that are copies of another (same footage in another folder) from the pictures",
@@ -638,6 +645,62 @@ def profiles_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+def proxies_cmd(args: argparse.Namespace) -> int:
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from videobrowser import proxies
+    from videobrowser.exports import recording_from_meta
+    from videobrowser.probe import ProbeError
+
+    out = args.out.expanduser().resolve()
+    if not (out / "scan.sqlite").exists():
+        print(f"no scan.sqlite in {out}", file=sys.stderr)
+        return 1
+    folder = out / proxies.FOLDER
+    db = ScanDB.open(out / "scan.sqlite")
+    try:
+        copied = db.copies()
+        metas = [
+            m for m in db.recording_metas()
+            if m["recording_id"] not in copied and (not args.date or m["date_label"] in args.date)
+        ]
+    finally:
+        db.close()
+    todo = []
+    for meta in metas:
+        try:
+            recording = recording_from_meta(meta)
+        except (ProbeError, OSError) as exc:
+            print(f"proxies: {meta['recording_id']}: source unavailable ({exc}); skipped")
+            continue
+        for chapter in recording.chapters:
+            if getattr(chapter.info, "has_alpha", False):
+                continue  # an overlay, not footage
+            todo.append((meta["recording_id"], chapter))
+    have = sum(1 for _, ch in todo if (folder / proxies.name_for(ch.path)).is_file())
+    minutes = sum(ch.duration for _, ch in todo) / 60
+    print(f"proxies: {len(todo)} file(s), {minutes:.0f} min of footage, {have} already made, in {folder}")
+    done = [have]
+    start = time.time()
+
+    def one(item):
+        rid, chapter = item
+        if (folder / proxies.name_for(chapter.path)).is_file():
+            return
+        made = proxies.make(chapter.path, chapter.info, folder)
+        done[0] += 1
+        size = made.stat().st_size / 1e6 if made else 0.0
+        state = f"{size:.0f} MB" if made else "failed"
+        print(f"[{done[0]} of {len(todo)}] {rid} {chapter.path.name}: {state} ({time.time() - start:.0f} s so far)", flush=True)
+
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        list(pool.map(one, todo))
+    total = sum(p.stat().st_size for p in folder.glob("*.mp4")) / 1e9 if folder.is_dir() else 0.0
+    print(f"proxies: done, {total:.1f} GB in {folder}; scan and pictures read them from now on")
+    return 0
+
+
 def copies_cmd(args: argparse.Namespace) -> int:
     from videobrowser.copies import copy_folders, find_copies
     from videobrowser.ratings import RatingsDB
@@ -691,6 +754,9 @@ def pictures_cmd(args: argparse.Namespace) -> int:
         return 1
     spec = args.picture_model or DEFAULT_MODEL
     device = pick_device(args.device)
+    from videobrowser import proxies
+
+    proxies.use(out / proxies.FOLDER)
     db = ScanDB.open(out / "scan.sqlite")
     try:
         metas = [m for m in db.recording_metas() if not args.date or m["date_label"] in args.date]
@@ -795,6 +861,9 @@ def scan_cmd(args: argparse.Namespace) -> int:
         f"over {len(days)} day(s), oldest first"
     )
     out.mkdir(parents=True, exist_ok=True)
+    from videobrowser import proxies
+
+    proxies.use(out / proxies.FOLDER)
     db = ScanDB.open(out / "scan.sqlite")
     device = pick_device(args.device)
     tracker = RiderTracker(
@@ -1092,6 +1161,8 @@ def main(argv: list[str] | None = None) -> int:
         return search_cmd(args)
     if args.cmd == "profiles":
         return profiles_cmd(args)
+    if args.cmd == "proxies":
+        return proxies_cmd(args)
     if args.cmd == "copies":
         return copies_cmd(args)
     if args.cmd == "pictures":
