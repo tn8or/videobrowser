@@ -276,6 +276,19 @@ def build_parser() -> argparse.ArgumentParser:
     search_p.add_argument("--date", action="append", default=[], metavar="YYYY-MM-DD", help="Only this day (repeatable)")
     search_p.add_argument("--device", default="auto", help="auto | cuda | mps | cpu")
 
+    profiles_p = sub.add_parser(
+        "profiles", help="List recordings whose camera profile does not fit what their pictures show"
+    )
+    profiles_p.add_argument("-o", "--out", type=Path, required=True, help="Scan output directory")
+    profiles_p.add_argument(
+        "--write-map", type=Path, default=None, metavar="FILE",
+        help="Write a camera map with the profiles the pictures suggest, for scan --map FILE --force",
+    )
+    profiles_p.add_argument(
+        "--set", action="append", default=[], metavar="RECORDING=PROFILE",
+        help="Add a map entry by hand, e.g. trackday_GX-1434=cockpit@0 (repeatable)",
+    )
+
     copies_p = sub.add_parser(
         "copies",
         help="Find recordings that are copies of another (same footage in another folder) from the pictures",
@@ -586,6 +599,42 @@ def search_cmd(args: argparse.Namespace) -> int:
             vote = {1: ", voted up", -1: ", voted down"}.get(m["vote"], "")
             where = f"  [{m['theme']} moment {m['t_start']:.0f}-{m['t_end']:.0f} s{vote}]"
         print(f"{i:3d}. {h.score:.3f}  {h.date_label}  {h.recording_id} @ {h.t:.0f} s{where}")
+    return 0
+
+
+def profiles_cmd(args: argparse.Namespace) -> int:
+    from videobrowser.profile_check import COCKPIT_FROM, camera_map, check
+
+    out = args.out.expanduser().resolve()
+    if not (out / "scan.sqlite").exists():
+        print(f"no scan.sqlite in {out}", file=sys.stderr)
+        return 1
+    db = ScanDB.open(out / "scan.sqlite")
+    try:
+        mismatches, rows = check(db)
+    finally:
+        db.close()
+    print(f"profiles: {len(rows)} recording(s) judged from their pictures, {len(mismatches)} clearly wrong")
+    for m in mismatches:
+        print(f"  {m.date_label}  {m.recording_id}: {m.why} -> {m.suggest}")
+    near = [r for r in rows if r["profile"] != "cockpit" and 0.3 <= r["cockpit"] < COCKPIT_FROM]
+    if near:
+        print(f"worth a look (dash in view {0.3:.0%}-{COCKPIT_FROM:.0%} on track, not called cockpit):")
+        for r in sorted(near, key=lambda r: -r["cockpit"]):
+            print(f"  {r['date_label']}  {r['recording_id']} ({r['profile']}, {r['cockpit']:.0%})")
+    extra = {}
+    for item in args.set:
+        rid, sep, prof = item.partition("=")
+        if not sep:
+            print(f"--set wants RECORDING=PROFILE, got {item!r}", file=sys.stderr)
+            return 1
+        extra[rid] = prof
+    if args.write_map:
+        data = camera_map(mismatches, extra)
+        args.write_map.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        ids = sorted(data["recordings"])
+        print(f"wrote {args.write_map} ({len(ids)} recording(s)); scan them again with:")
+        print(f"  videobrowser scan INPUTS -o {out} --map {args.write_map} --force --only <file name> ...")
     return 0
 
 
@@ -1041,6 +1090,8 @@ def main(argv: list[str] | None = None) -> int:
         return facing_cmd(args)
     if args.cmd == "search":
         return search_cmd(args)
+    if args.cmd == "profiles":
+        return profiles_cmd(args)
     if args.cmd == "copies":
         return copies_cmd(args)
     if args.cmd == "pictures":

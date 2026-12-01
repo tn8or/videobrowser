@@ -700,6 +700,24 @@ crash, "a great overtake" finds little. The rating page has the same search
 in its header: Enter ranks the page's moments by how well their picture
 matches, empty goes back.
 
+### Checking the camera profiles
+
+`videobrowser profiles -o OUT` compares each recording's camera profile with
+its pictures: the "dash fills the view" look averaged over its seconds on
+track. A recording not called cockpit where that is 45% or more is listed as
+clearly wrong (all 4 looked at were onboard cameras), and a band below that
+as worth a look; the look does not tell every mount apart (cockpit cameras
+sit at 25% median, "ground" at 14%). `--write-map FILE` writes a camera map
+that keeps each recording's rotation ("cockpit@180"; `--set ID=PROFILE` adds
+one by hand), for
+
+```bash
+videobrowser scan INPUTS -o OUT --map FILE --force --only GX011399 ...
+```
+
+Which way up a picture is cannot be read from the stored vectors (CLIP's
+"upside-down photo" scores upright footage high too), so that is not checked.
+
 ### Quick tags from the picture
 
 `train` also learns the quick tags from the pictures (`tags.py`): for each tag
