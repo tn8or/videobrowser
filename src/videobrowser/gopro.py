@@ -234,6 +234,22 @@ def iter_video_paths(
     return found
 
 
+def _recording_key(path: Path) -> tuple[str, str, str] | None:
+    match = stem_match(path)
+    if not match:
+        return None
+    return str(path.parent.resolve()), match.group("prefix").upper(), match.group("recording")
+
+
+def whole_recordings(chosen: list[Path], paths: list[Path]) -> list[Path]:
+    """*chosen* plus every other chapter in *paths* of the recordings they
+    belong to, in *paths*' order: a recording is scanned whole or not at
+    all, since a scan replaces all of its rows."""
+    keys = {k for k in map(_recording_key, chosen) if k is not None}
+    picked = set(chosen)
+    return [p for p in paths if p in picked or _recording_key(p) in keys]
+
+
 def group_recordings(
     paths: list[Path],
     input_roots: list[Path] | None = None,
@@ -267,6 +283,10 @@ def group_recordings(
                 print(f"skip unreadable {path.name}: {exc}")
                 skipped = True
                 continue
+            if info.has_alpha:
+                print(f"skip {path.name}: an overlay with an alpha channel, not camera footage")
+                skipped = True
+                continue
             rec.chapters.append(
                 Chapter(
                     path=path,
@@ -289,6 +309,11 @@ def group_recordings(
             info = probe(path)
         except ProbeError as exc:
             print(f"skip unreadable {path.name}: {exc}")
+            continue
+        if info.has_alpha:
+            # RaceBox's data overlay rendered for Final Cut: graphics on a
+            # transparent background, nothing to find in it.
+            print(f"skip {path.name}: an overlay with an alpha channel, not camera footage")
             continue
         rec = Recording(
             recording_id=qualified_recording_id(path, input_roots),

@@ -236,6 +236,7 @@ track days.
 | `--conf` | 0.25 | YOLO confidence threshold |
 | `--exclude` | none | Repeatable; skip files/folders whose path contains the text |
 | `--date YYYY-MM-DD` | all days | Repeatable; only scan recordings from that day |
+| `--only TEXT` | all files | Repeatable; only files whose path contains the text (rescan some files under the same input folder, so they keep their ids) |
 | `--follow-links` | off | Include linked files that point outside the input folders (skipped links are listed in the output) |
 | `--previews` | 8 | Annotated preview JPEGs per recording |
 | `--max-clip-seconds` | 24 | Max clip window length |
@@ -259,6 +260,14 @@ for the complete list.
 ## Shorts
 
 `scan` works through the recordings oldest first (by file creation time).
+A file whose metadata has no date (a Final Cut export) goes by the date and
+time in its name, as local time: "RaceBox Track Sessionon 24-05-2025
+11-20.csv.mov" starts 24 May 2025 11:20 in Denmark, where the RaceBox
+session of that name starts; scan then lays it on the RaceBox log as it does
+any recording without GPS. Without either it lands on the day `unknown`.
+Files whose picture has an alpha channel are skipped: those are graphics
+made to lay over footage (RaceBox's data overlay rendered to ProRes 4444 for
+Final Cut, named like the session), not camera footage.
 Copies of the same recording in several folders (same start time, length and
 file sizes) are scanned once. `videobrowser shorts -o output` then builds the
 shorts of every scanned day (`--date` for one). Run `verticals` first so the
