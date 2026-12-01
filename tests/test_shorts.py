@@ -3,6 +3,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from videobrowser.db import ScanDB
@@ -835,3 +836,54 @@ def test_collect_short_finished_renders_and_maps_chapters(tmp_path, monkeypatch)
         ("GX020001.MP4", 0.0, 3.0, 180),
     ]
     assert "action-01.fcpxml" in (out / "klip.txt").read_text()
+
+
+def test_drop_lookalikes_keeps_the_better_one_and_fails_open():
+    import videobrowser.shorts as shorts
+    from videobrowser.pictures import pack
+
+    rng = np.random.default_rng(0)
+    base = rng.normal(0, 1, 32)  # what every moment of the day shares
+
+    def moment(score, own, theme="action", picture=True):
+        m = Moment(theme, 100.0 * score, 100.0 * score + 6, score, [Segment("A", 100.0 * score, 100.0 * score + 6)])
+        vec = base + own
+        return m, ({"picture": pack(vec / np.linalg.norm(vec))} if picture else {})
+
+    distinct = [rng.normal(0, 1, 32) for _ in range(6)]
+    cases = [
+        moment(9, distinct[0]),
+        moment(8, distinct[0] + rng.normal(0, 0.05, 32)),  # the same picture again, scored lower
+        moment(7, distinct[1]),
+        moment(6, distinct[2]),
+        moment(5, distinct[3]),
+        moment(4, distinct[1] + rng.normal(0, 0.05, 32), theme="crash"),  # own crash: kept anyway
+        moment(3, distinct[2], picture=False),  # no picture: kept
+        moment(2, distinct[4]),
+    ]
+    moments = [m for m, _ in cases]
+    known = {id(m): (f, m.score, None) for m, f in cases}
+    left_out = []
+    kept = shorts.drop_lookalikes(moments, known, 0.9, left_out)
+    assert left_out == [moments[1]]
+    assert moments[1].why[-1].startswith("dropped: looks like action at") and "similarity" in moments[1].why[-1]
+    assert kept == [m for m in moments if m is not moments[1]]
+    # 0 = off is handled by the caller; a high threshold drops nothing.
+    assert shorts.drop_lookalikes(moments, known, 0.999, []) == moments
+    # Too few pictures in the day to centre on: nothing dropped.
+    few = moments[:3]
+    assert shorts.drop_lookalikes(few, known, 0.5, []) == few
+
+
+def test_raw_cosine_cannot_tell_a_repeat_but_the_centred_one_can():
+    from videobrowser.pictures import centred_similarity
+
+    rng = np.random.default_rng(1)
+    shared = rng.normal(0, 1, 64) * 5  # a day's footage is mostly the same picture
+    vecs = np.stack([shared + rng.normal(0, 1, 64) for _ in range(10)])
+    vecs[1] = vecs[0] + rng.normal(0, 0.1, 64)
+    unit = vecs / np.linalg.norm(vecs, axis=1, keepdims=True)
+    raw = unit @ unit.T
+    centred = centred_similarity(unit)
+    assert raw[2, 3] > 0.9  # two different moments, raw: "alike"
+    assert centred[0, 1] > 0.9 > centred[2, 3]

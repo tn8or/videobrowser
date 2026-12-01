@@ -119,8 +119,11 @@ def list_moments(
         files.setdefault(f["clip_key"], []).append((f["kind"], f["path"], f["start"]))
     under = under.resolve() if under is not None else None
     tagset = _tagset(db)
+    copied = db.copies()
     out = []
     for row in rows:
+        if row["recording_id"] in copied:  # the same footage is shown from its original
+            continue
         if day and row["date_label"] != day:
             continue
         vote = row["vote"] or 0

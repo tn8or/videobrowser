@@ -300,6 +300,31 @@ shorts/2026-08-01/
   moments.json             # what was found and how each camera was synced
 ```
 
+**Look-alikes.** With pictures (`videobrowser pictures`), a moment that looks
+like a better-scored one of the same day is left out (`klip.txt` /
+`moments.json` say "dropped: looks like ..."). The test is the cosine of the
+two moments' picture vectors after taking away the day's mean vector: raw
+CLIP vectors of one day's track footage are all alike (median 0.93 between
+moments on the first 531 moments), so raw cosine cannot tell a repeat, while
+day-centred the median pair is about 0. `--dedup` sets the threshold (default
+0.9, `0` keeps them all). On those 531 moments 0.9 left out 64 (12%): 27 of
+them the same recording under 30 s from the kept one, 13 voted up, 11
+down, only 1 with the opposite vote to the moment it looks like; 0.8 would
+leave out 159 and 0.95 only 22. Moments without a picture, own crashes and
+off-tracks, and days with fewer than 5 pictured moments are never touched.
+
+**The same footage in several folders.** `videobrowser copies -o output`
+finds recordings that hold another recording's footage (Final Cut's re-wrapped
+copies, trimmed exports, a card dumped twice), from the pictures: 40 seconds
+spread over the recording must match (cosine 0.97+) seconds of another
+recording of the same day, at least 80% of them at one and the same offset.
+It lists them and the folders that hold nothing but copies, and stores them:
+`scan` then skips the copies, `shorts` leaves them out, the rating page hides
+their moments, and a vote on a copy's moment is passed on to the same seconds
+of the original. Of two copies the one best placed in time is kept (GoPro
+GPS, then RaceBox), then the longest, then a camera's own file over a Final
+Cut one. Nothing is deleted; `--dry-run` only lists.
+
 **Finished cuts.** `shorts --render` also writes each short as one 1080x1920
 `.mp4` (NVENC when the machine has it, else x264). Every piece's sound is
 re-encoded and faded in and out over 30 ms before the pieces are joined, so

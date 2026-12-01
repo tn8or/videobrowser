@@ -117,6 +117,15 @@ CREATE TABLE IF NOT EXISTS picture_runs (
     model TEXT NOT NULL
 );
 
+-- Recordings that hold another one's footage (``copies.py``): scan and
+-- shorts leave them out. canonical t = this recording's t + offset.
+CREATE TABLE IF NOT EXISTS copies (
+    recording_id TEXT PRIMARY KEY,
+    canonical TEXT NOT NULL,
+    offset REAL NOT NULL,
+    share REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS clips (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     recording_id TEXT NOT NULL,
@@ -448,6 +457,19 @@ class ScanDB:
                 (model,),
             )
         }
+
+    def save_copies(self, found: list) -> None:
+        """Replace the stored copies with *found* (``copies.Copy``)."""
+        self.conn.execute("DELETE FROM copies")
+        self.conn.executemany(
+            "INSERT INTO copies(recording_id, canonical, offset, share) VALUES (?, ?, ?, ?)",
+            [(c.recording, c.canonical, c.offset, c.share) for c in found],
+        )
+        self.conn.commit()
+
+    def copies(self) -> dict[str, tuple[str, float]]:
+        """{recording id: (the recording it copies, offset)}."""
+        return {r[0]: (r[1], float(r[2])) for r in self.conn.execute("SELECT recording_id, canonical, offset FROM copies")}
 
     def picture_models(self) -> dict[str, str]:
         """{recording id: the picture model it was embedded with}."""

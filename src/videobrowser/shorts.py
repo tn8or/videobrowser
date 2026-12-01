@@ -45,6 +45,7 @@ import numpy as np
 from videobrowser.db import ScanDB
 from videobrowser.events import ClipWindow
 from videobrowser.motion import DEFAULT_THRESHOLD, TRACK_MOTION
+from videobrowser.pictures import DEFAULT_DEDUP
 from videobrowser.probe import ProbeError, local_date_label, probe
 from videobrowser.sync import CameraClock, ChapterRef, align, parallel
 from videobrowser.telemetry import DEFAULT_MIN_TRACK_KMH, STOPPED_KMH
@@ -323,7 +324,12 @@ def _picture_conn(path: str) -> sqlite3.Connection:
 
 def load_days(db: ScanDB, out_dir: Path) -> dict[str, DayData]:
     days: dict[str, DayData] = {}
+    copied = db.copies()
+    if copied:
+        print(f"shorts: {len(copied)} recording(s) left out as copies of another (videobrowser copies)")
     for row in db.recording_metas():
+        if row["recording_id"] in copied:
+            continue
         chapters = [
             ChapterRef(Path(c["path"]), float(c["offset"]), float(c["duration"]))
             for c in json.loads(row["chapters"])
@@ -1468,6 +1474,57 @@ def picture_tag_moments(moments: list[Moment], known: dict, scorer, left_out: li
 WRONG_THEME_TAG = "wrong theme"
 
 
+def drop_lookalikes(
+    moments: list[Moment], known: dict, threshold: float, left_out: list[Moment]
+) -> list[Moment]:
+    """*moments* without those whose picture looks like a better one of the
+    same day: best score first, a moment goes to *left_out* when the
+    similarity of its day-centred picture vector (``pictures.
+    centred_similarity``) to one already kept is *threshold* or more.
+    Moments without a picture, own crashes and off-tracks, and moments a
+    tag keeps are never left out (they still count as kept). A day with
+    fewer than ``DEDUP_MIN_MOMENTS`` pictures is left as it is. *known*:
+    ``learned_scores``' result (the picture is in its features)."""
+    from videobrowser.pictures import DEDUP_MIN_MOMENTS, centred_similarity, unit, unpack
+
+    with_pic = []
+    for m in moments:
+        pic = known[id(m)][0].get("picture")
+        if pic:
+            try:
+                with_pic.append((m, unit(unpack(pic))))
+            except ValueError:
+                continue
+    if len(with_pic) < DEDUP_MIN_MOMENTS:
+        return moments
+    size = max({v.shape[0] for _, v in with_pic}, key=[v.shape[0] for _, v in with_pic].count)
+    with_pic = [(m, v) for m, v in with_pic if v.shape[0] == size]
+    sim = centred_similarity(np.stack([v for _, v in with_pic]))
+    index = {id(m): i for i, (m, _) in enumerate(with_pic)}
+    kept_idx: list[int] = []
+    dropped: set[int] = set()
+    for m in sorted(moments, key=lambda m: -m.score):
+        i = index.get(id(m))
+        if i is None:
+            continue
+        exempt = m.keep or m.theme in ACTION_EXEMPT_THEMES
+        best = max(kept_idx, key=lambda k: sim[i, k], default=None)
+        if not exempt and best is not None and sim[i, best] >= threshold:
+            other = with_pic[best][0]
+            seg = other.segments[0]
+            m.why.append(
+                f"dropped: looks like {other.theme} at {_clock_label(other.utc_start)} "
+                f"({seg.recording_id} @ {seg.t_start:.0f} s), similarity {sim[i, best]:.2f}"
+            )
+            left_out.append(m)
+            dropped.add(id(m))
+            continue
+        kept_idx.append(i)
+    if dropped:
+        print(f"  look-alikes: {len(dropped)} moment(s) left out (--dedup {threshold:g})")
+    return [m for m in moments if id(m) not in dropped]
+
+
 def skip_low_scores(
     moments: list[Moment], day: DayData, known: dict, left_out: list[Moment],
     min_score: float, top: float, explore: float, min_speed: float = DEFAULT_MIN_TRACK_KMH,
@@ -1877,10 +1934,13 @@ def build_shorts(
     finished: bool = False,
     path_map: list[tuple[str, str]] | None = None,
     picture_tags: bool = True,
+    dedup: float = DEFAULT_DEDUP,
 ) -> dict[str, list[Path]]:
     """*finished*: also write each short as one .mp4 and a Final Cut
     timeline (``cuts.py``; *path_map* for the latter). *picture_tags*: act on
-    the quick tags the picture is sure of (``picture_tag_moments``). *corners*: add moments around the sharpest corners of the front
+    the quick tags the picture is sure of (``picture_tag_moments``). *dedup*:
+    leave out moments that look like a better one of the same day
+    (``drop_lookalikes``; 0 keeps them). *corners*: add moments around the sharpest corners of the front
     cameras (``corner_moments``). *ratings*: register the day's moments and their files in the local
     ratings database (``ratings.py``). *min_score* / *top* / *explore*:
     skip moments the learned score rates low (``learn.gate``)."""
@@ -1949,6 +2009,8 @@ def build_shorts(
         if picture_tags:
             moments = picture_tag_moments(moments, known, scorer, left_out)
         moments = skip_low_scores(moments, day, known, left_out, min_score, top, explore, min_speed)
+        if dedup > 0:
+            moments = drop_lookalikes(moments, known, dedup, left_out)
         plans = plan_shorts(moments, max_seconds, max_action_shorts)
         day_dir = out_dir / "shorts" / label
         day_dir.mkdir(parents=True, exist_ok=True)

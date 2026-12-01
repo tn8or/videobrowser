@@ -31,6 +31,15 @@ import numpy as np
 DEFAULT_MODEL = "ViT-B-16:datacomp_xl_s13b_b90k"
 EVERY_S = 1.0
 BATCH = 32
+# shorts --dedup: two moments of a day look alike from this similarity of
+# their day-centred picture vectors (``centred_similarity``). Raw CLIP vectors
+# of one day's track footage are all alike (median 0.93 between moments on
+# the first 531), so raw cosine cannot tell a repeat; centred on the day the
+# median pair is about 0 and 0.9 is the top 1%, mostly the same seconds cut
+# twice. Chosen on that data: see README.
+DEFAULT_DEDUP = 0.9
+# Fewer moments with a picture than this in a day: no centring, no dedup.
+DEDUP_MIN_MOMENTS = 5
 # Read only the keyframes when they are at most this far apart: a frame up
 # to this much off its second looks the same, and it halves what is read.
 KEYFRAME_GAP_S = 1.5
@@ -89,6 +98,16 @@ def unpack(text: str) -> np.ndarray:
 def unit(vec: np.ndarray) -> np.ndarray:
     norm = float(np.linalg.norm(vec))
     return vec / norm if norm > 0 else vec
+
+
+def centred_similarity(vecs: np.ndarray) -> np.ndarray:
+    """Cosine similarity between *vecs* (one per row) after taking away
+    their mean: what sets each apart from the rest of the day, not the
+    track, sky and dash they all share."""
+    v = np.asarray(vecs, dtype=np.float32)
+    v = v - v.mean(axis=0)
+    v = v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-9)
+    return v @ v.T
 
 
 class PictureModel:

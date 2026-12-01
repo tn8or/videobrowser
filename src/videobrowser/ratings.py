@@ -457,6 +457,58 @@ class RatingsDB:
             """
         ).fetchall()
 
+    # --- copies (``copies.py``) --------------------------------------------
+
+    def set_copies(self, copies: dict[str, tuple[str, float]]) -> None:
+        """Remember which recordings are copies of another, so the rating
+        page can hide their moments: {recording: (canonical, offset)}."""
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('copies', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (json.dumps({r: [c, o] for r, (c, o) in copies.items()}),),
+        )
+        self.conn.commit()
+
+    def copies(self) -> dict[str, tuple[str, float]]:
+        row = self.conn.execute("SELECT value FROM meta WHERE key = 'copies'").fetchone()
+        if row is None:
+            return {}
+        return {r: (c, float(o)) for r, (c, o) in json.loads(row["value"]).items()}
+
+    def pass_votes_to_originals(self, copies: dict[str, tuple[str, float]]) -> int:
+        """Give the same seconds of the recording a copy copies the copy's
+        own votes, where they have none yet (as inherited votes, so the
+        footage is trained on once). Returns how many moments got one."""
+        given = 0
+        now_rows = []
+        for row in self.conn.execute(
+            "SELECT clip_key, date_label, recording_id, t_start, t_end FROM clips"
+        ).fetchall():
+            if row["recording_id"] not in copies:
+                continue
+            vote = self.latest_vote(row["clip_key"])
+            if vote is None or vote["vote"] == 0 or vote["inherited_from"]:
+                continue
+            canonical, offset = copies[row["recording_id"]]
+            span = (row["t_start"] + offset, row["t_end"] + offset)
+            for other in self.conn.execute(
+                "SELECT clip_key, t_start, t_end FROM clips WHERE date_label = ? AND recording_id = ?",
+                (row["date_label"], canonical),
+            ).fetchall():
+                if overlap(span, (other["t_start"], other["t_end"])) < INHERIT_IOU:
+                    continue
+                if self.latest_vote(other["clip_key"]) is not None:
+                    continue
+                now_rows.append(
+                    (other["clip_key"], vote["vote"], vote["tags"], self.machine_id, vote["voted_at"], row["clip_key"])
+                )
+                given += 1
+        self.conn.executemany(
+            "INSERT INTO votes(clip_key, vote, tags, machine_id, voted_at, inherited_from) VALUES (?, ?, ?, ?, ?, ?)",
+            now_rows,
+        )
+        self.conn.commit()
+        return given
+
     def stats(self) -> dict[str, int]:
         latest = self.conn.execute(
             """

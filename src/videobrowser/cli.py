@@ -20,6 +20,7 @@ from videobrowser.pipeline import ScanConfig, pick_device, scan_recording
 from videobrowser.profiles import CameraMap
 from videobrowser.riders import RiderTracker
 from videobrowser.telemetry import DEFAULT_MIN_TRACK_KMH, STOPPED_KMH
+from videobrowser.pictures import DEFAULT_DEDUP
 from videobrowser.vehicles import DEFAULT_MAX_SHARE
 
 
@@ -266,6 +267,15 @@ def build_parser() -> argparse.ArgumentParser:
         "combine with --set to start over",
     )
 
+    copies_p = sub.add_parser(
+        "copies",
+        help="Find recordings that are copies of another (same footage in another folder) from the pictures",
+    )
+    copies_p.add_argument("-o", "--out", type=Path, required=True, help="Scan output directory")
+    copies_p.add_argument(
+        "--dry-run", action="store_true", help="Only list them; store nothing and pass no votes on"
+    )
+
     pictures_p = sub.add_parser(
         "pictures",
         help="Embed one frame a second of already scanned recordings (what the picture looks like), "
@@ -331,6 +341,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-picture-tags",
         action="store_true",
         help="Don't leave out moments the picture says are the paddock, or move ones it says have the wrong theme",
+    )
+    shorts.add_argument(
+        "--dedup",
+        type=float,
+        default=DEFAULT_DEDUP,
+        metavar="SIM",
+        help=(
+            "Leave out a moment whose picture looks like a better one of the same day this much or more "
+            f"(similarity of the day-centred picture vectors, -1..1; default {DEFAULT_DEDUP}, 0 keeps them)"
+        ),
     )
     shorts.add_argument(
         "--no-extra-angle",
@@ -472,6 +492,7 @@ def shorts_cmd(args: argparse.Namespace) -> int:
         finished=args.render,
         path_map=parse_path_map(args.fcp_path_map),
         picture_tags=not args.no_picture_tags,
+        dedup=args.dedup,
     )
     return 0
 
@@ -521,6 +542,47 @@ def facing_cmd(args: argparse.Namespace) -> int:
     finally:
         db.close()
     print("next: videobrowser verticals --force / shorts -o " + str(out))
+    return 0
+
+
+def copies_cmd(args: argparse.Namespace) -> int:
+    from videobrowser.copies import copy_folders, find_copies
+    from videobrowser.ratings import RatingsDB
+
+    out = args.out.expanduser().resolve()
+    if not (out / "scan.sqlite").exists():
+        print(f"no scan.sqlite in {out}", file=sys.stderr)
+        return 1
+    db = ScanDB.open(out / "scan.sqlite")
+    try:
+        found = find_copies(db)
+        metas = {m["recording_id"]: m for m in db.recording_metas()}
+        minutes = sum(float(metas[c.recording]["duration"]) for c in found) / 60
+        print(f"copies: {len(found)} recording(s), {minutes:.0f} min, hold another recording's footage")
+        for c in sorted(found, key=lambda c: (metas[c.recording]["date_label"], c.recording)):
+            print(
+                f"  {metas[c.recording]['date_label']}  {c.recording}  =  {c.canonical}"
+                f"  ({c.offset:+.1f} s, {c.share:.0%} of samples)"
+            )
+        folders = copy_folders(db, found)
+        if folders:
+            print("folders with copies (copies / recordings; nothing is deleted):")
+            for folder, n, k in folders:
+                print(f"  {k}/{n}  {folder}" + ("  <- nothing but copies" if k == n else ""))
+        if args.dry_run:
+            print("dry run: nothing stored")
+            return 0
+        db.save_copies(found)
+    finally:
+        db.close()
+    copied = {c.recording: (c.canonical, c.offset) for c in found}
+    ratings = RatingsDB.open()
+    try:
+        ratings.set_copies(copied)
+        n = ratings.pass_votes_to_originals(copied)
+    finally:
+        ratings.close()
+    print(f"stored: scan and shorts now leave the copies out; {n} vote(s) passed on to the originals")
     return 0
 
 
@@ -693,6 +755,13 @@ def scan_cmd(args: argparse.Namespace) -> int:
 
     config.racebox_track = load_track(sessions_dir)
 
+    copied = db.copies()
+    if copied:
+        kept = [r for r in recordings if r.recording_id not in copied]
+        for r in recordings:
+            if r.recording_id in copied:
+                print(f"skip {r.recording_id}: a copy of {copied[r.recording_id][0]} (videobrowser copies)")
+        recordings = kept
     all_events = []
     try:
         for i, recording in enumerate(recordings, 1):
@@ -926,6 +995,8 @@ def main(argv: list[str] | None = None) -> int:
         return shorts_cmd(args)
     if args.cmd == "facing":
         return facing_cmd(args)
+    if args.cmd == "copies":
+        return copies_cmd(args)
     if args.cmd == "pictures":
         return pictures_cmd(args)
     if args.cmd in ("horizontals", "verticals"):
