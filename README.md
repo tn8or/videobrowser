@@ -269,7 +269,10 @@ Files whose picture has an alpha channel are skipped: those are graphics
 made to lay over footage (RaceBox's data overlay rendered to ProRes 4444 for
 Final Cut, named like the session), not camera footage.
 Copies of the same recording in several folders (same start time, length and
-file sizes) are scanned once. `videobrowser shorts -o output` then builds the
+file sizes) are scanned once. A file scan cannot read is listed and skipped;
+a 1067-byte "macOS symlink to ..." is a link a Mac wrote on the share (for
+instance into a Final Cut library's `__AsyncCopying`), not a damaged video:
+the footage is wherever it points, or in a copy elsewhere. `videobrowser shorts -o output` then builds the
 shorts of every scanned day (`--date` for one). Run `verticals` first so the
 shorts can copy whole vertical clips; without them every piece is cut from
 the source. Each short is a folder of the day's 9:16
