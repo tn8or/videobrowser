@@ -150,5 +150,39 @@ def events_to_json(events: list[Event], clips: list[dict[str, Any]]) -> dict[str
     }
 
 
+def events_json_from_db(db) -> dict[str, Any]:
+    """``events_to_json`` of every event in the scan database (``ScanDB``),
+    so ``events.json`` holds all recordings, not only those the last scan
+    run (``--date`` / ``--only``) touched."""
+    out = []
+    for row in db.all_events():
+        try:
+            extra = json.loads(row["extra"]) if row["extra"] else {}
+        except json.JSONDecodeError:
+            extra = {}
+        track = row["track_id"]
+        if isinstance(track, str) and track.lstrip("-").isdigit():
+            track = int(track)
+        out.append(
+            {
+                "type": row["type"],
+                "t_start": round(float(row["t_start"]), 3),
+                "t_end": round(float(row["t_end"]), 3),
+                "score": round(float(row["score"]), 4),
+                "recording_id": row["recording_id"],
+                "track_id": track,
+                "extra": extra,
+            }
+        )
+    return {"events": out, "clips": []}
+
+
+def write_events_json(db, path) -> int:
+    """Write ``events_json_from_db`` to *path* (``Path``); returns how many events."""
+    data = events_json_from_db(db)
+    path.write_text(json.dumps(data, indent=2))
+    return len(data["events"])
+
+
 def dumps_extra(extra: dict[str, Any]) -> str:
     return json.dumps(extra, default=str)

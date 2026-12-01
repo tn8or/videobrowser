@@ -36,7 +36,7 @@ def test_two_machines_share_moments_and_votes_latest_wins(tmp_path):
     a = RatingsDB.open(mac)
     latest = a.latest_vote(key)
     assert latest["vote"] == -1 and json.loads(latest["tags"]) == ["boring"]
-    assert a.stats() == {"moments": 1, "up": 0, "down": 1}
+    assert a.stats() == {"moments": 1, "up": 0, "down": 1, "pairs": 0}
     a.close()
     # Nothing new: nothing moves, and votes are never doubled.
     again = sync(shared, mac)
@@ -92,3 +92,20 @@ def test_sync_command(tmp_path, capsys):
     assert main(["ratings", "sync"]) == 1
     assert main(["ratings", "sync", str(tmp_path / "box")]) == 0
     assert "sent 0 moment(s)" in capsys.readouterr().out
+
+
+def test_comparisons_travel_once(tmp_path):
+    shared = tmp_path / "shared"
+    mac, pc = tmp_path / "mac.sqlite", tmp_path / "pc.sqlite"
+    a = RatingsDB.open(mac)
+    k1, k2 = a.register(_rec(tmp_path, 1, "mac")), a.register(_rec(tmp_path, 2, "mac"))
+    a.compare(k1, k2, 1)
+    a.compare(k2, k1, 0)
+    a.close()
+    assert sync(shared, mac).sent_votes == 2
+    assert sync(shared, pc).got_votes == 2
+    b = RatingsDB.open(pc)
+    assert [(r["a"], r["b"], r["result"]) for r in b.comparisons()] == [(k1, k2, 1), (k2, k1, 0)]
+    b.close()
+    assert sync(shared, pc).got_votes == 0  # read once
+    assert sync(shared, mac).sent_votes == 0

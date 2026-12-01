@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -27,6 +28,9 @@ class VideoInfo:
     # UTC epoch seconds of the recording start, from the clip's creation
     # metadata. None when no usable timestamp is present.
     creation_utc: float | None = None
+    # The picture has an alpha channel: a graphics layer made to lay over
+    # footage (RaceBox's data overlay rendered to ProRes 4444), never a camera.
+    has_alpha: bool = False
 
 
 def ffprobe_json(path: Path) -> dict[str, Any]:
@@ -106,6 +110,48 @@ def _creation_utc(tags: dict[str, Any]) -> float | None:
     return local.astimezone(timezone.utc).timestamp()
 
 
+# A date and time in a file name, day first ("RaceBox Track Session on
+# 24-05-2025 11-20", as RaceBox names its sessions and Final Cut keeps in an
+# export's name, also as "Sessionon") or year first ("2025-05-24 11.20.05").
+_NAME_TIME = (
+    re.compile(
+        r"(?<!\d)(?P<d>\d{1,2})[-./](?P<m>\d{1,2})[-./](?P<y>\d{4})[ _T]+"
+        r"(?P<H>\d{1,2})[-.:](?P<M>\d{2})(?:[-.:](?P<S>\d{2})(?!\d))?"
+    ),
+    re.compile(
+        r"(?<!\d)(?P<y>\d{4})[-./](?P<m>\d{1,2})[-./](?P<d>\d{1,2})[ _T]+"
+        r"(?P<H>\d{1,2})[-.:](?P<M>\d{2})(?:[-.:](?P<S>\d{2})(?!\d))?"
+    ),
+)
+
+
+# Pixel formats with an alpha channel (ffmpeg names).
+_ALPHA_FORMATS = ("yuva", "rgba", "bgra", "argb", "abgr", "gbrap", "ya8", "ya16")
+
+
+def name_utc(path: Path | str) -> float | None:
+    """When *path*'s file name says it was started, as UTC epoch seconds,
+    for files whose metadata holds no date (Final Cut exports). The name's
+    clock is local time, Europe/Copenhagen, as RaceBox names its sessions:
+    "on 24-05-2025 11-20" is the session whose log starts 09:20 UTC. None
+    when the name holds no date and time."""
+    name = Path(path).name
+    for pattern in _NAME_TIME:
+        for found in pattern.finditer(name):
+            g = found.groupdict()
+            try:
+                naive = datetime(
+                    int(g["y"]), int(g["m"]), int(g["d"]), int(g["H"]), int(g["M"]), int(g["S"] or 0)
+                )
+            except ValueError:
+                continue
+            if naive.year < MIN_CREATION_YEAR:
+                continue
+            local = naive.replace(tzinfo=ZoneInfo("Europe/Copenhagen"))
+            return local.astimezone(timezone.utc).timestamp()
+    return None
+
+
 def local_date_label(utc_epoch: float | None, tz_name: str = "Europe/Copenhagen") -> str:
     """Calendar date in *tz_name* for grouping outputs (``YYYY-MM-DD``)."""
     if utc_epoch is None:
@@ -134,7 +180,38 @@ def _fps(stream: dict[str, Any]) -> float:
     return 25.0
 
 
+# macOS writes a symlink on an SMB share as a small "XSym" file (Minshall-
+# French format): "XSym", the target's length, its MD5 and the target path.
+# Windows (and ffprobe) see a 1067-byte file that is no video.
+_XSYM_SIZE = 1067
+
+
+def symlink_stub_target(path: Path) -> str | None:
+    """The target of a macOS symlink stored on an SMB share, None when
+    *path* is not one."""
+    try:
+        if path.stat().st_size != _XSYM_SIZE:
+            return None
+        with path.open("rb") as f:
+            head = f.read(_XSYM_SIZE)
+    except OSError:
+        return None
+    lines = head.split(b"\n")
+    if len(lines) < 4 or lines[0] != b"XSym":
+        return None
+    try:
+        length = int(lines[1])
+    except ValueError:
+        return None
+    return lines[3][:length].decode("utf-8", errors="replace")
+
+
 def probe(path: Path) -> VideoInfo:
+    target = symlink_stub_target(Path(path))
+    if target is not None:
+        # Not a damaged video: a link to a file on the Mac that wrote it
+        # (often a Final Cut library's __AsyncCopying), which is not here.
+        raise ProbeError(f"a macOS symlink to {target}, not a video; the file it points to is on that Mac")
     data = ffprobe_json(path)
     video = next((s for s in data.get("streams") or [] if s.get("codec_type") == "video"), None)
     if video is None:
@@ -158,5 +235,7 @@ def probe(path: Path) -> VideoInfo:
         codec=str(video.get("codec_name") or ""),
         has_gpmd=gpmd_index is not None,
         gpmd_index=gpmd_index,
-        creation_utc=_creation_utc(fmt.get("tags") or {}),
+        # No date in the metadata (a Final Cut export): the file name's, if any.
+        creation_utc=_creation_utc(fmt.get("tags") or {}) or name_utc(path),
+        has_alpha=str(video.get("pix_fmt") or "").startswith(_ALPHA_FORMATS),
     )

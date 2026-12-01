@@ -18,6 +18,18 @@ voted on there is no honest estimate and the model counts 0%.
 Votes a moment only got from another one (the same footage in another
 output, or a rescan's predecessor) are left out of training, so one piece of
 footage counts once. A "great" tag counts the vote twice.
+
+A-vs-B comparisons from the rating page's pair mode (``ratings.compare``)
+train the same weights: a Bradley-Terry term, P(a beats b) = sigmoid(score
+a - score b) on the model's log-odds, is added to the logistic loss, each
+comparison weighing ``PAIR_WEIGHT`` of a vote; "equal" pulls the two
+together. The held-out check also reports how many held-out comparisons
+the model orders right (``cv_pair_accuracy``).
+
+The quick tags are learned from the pictures too (``tags.py``): each tag
+that can be told on unseen days gives an input, its probability
+(``tag_paddock`` etc.), worked out for a voted moment by a tag model that
+did not see its day.
 """
 
 from __future__ import annotations
@@ -29,6 +41,7 @@ from datetime import datetime, timezone
 
 import numpy as np
 
+from videobrowser.pictures import LOOKS, unpack
 from videobrowser.ratings import RatingsDB
 
 BLEND_FROM = 30
@@ -40,6 +53,8 @@ FOLDS = 5
 MIN_DAYS = 3
 AUC_FLOOR = 0.5
 AUC_FULL = 0.8
+# One A-vs-B comparison counts this much of an up/down vote in the loss.
+PAIR_WEIGHT = 1.0
 # A reason given with a down vote counts for more than a bare thumb.
 TAG_WEIGHT = {"great": 2.0, "paddock": 2.0, "boring": 1.5, "bad picture": 1.5, "crash seen": 2.0}
 # What the model sees. Chosen by a rule fixed beforehand, not by trying
@@ -57,7 +72,18 @@ NUMERIC = (
     "rider_share", "group_share", "closing",
 )
 HELD_BACK = ("kerb_share", "pieces", "hour", "riding_share", "brake_g", "accel_g", "lean_max")
-_NUMERIC = frozenset(NUMERIC)
+# What the picture looks like (``pictures.py``). Same rule as above, applied
+# by ``fit`` itself: a look joins the model once half the votes carry it
+# (after ``videobrowser pictures`` and a shorts run on the voted days).
+LOOK_NAMES = tuple(LOOKS)
+# "Looks like the moments you voted up": the votes of the moments whose
+# picture is nearest, from other days only (``_looks_liked``).
+LIKED = "looks_liked"
+KNN_K = 15
+KNN_TAU = 0.02
+KNN_MIN = 20  # voted moments with a picture before it counts
+KNN_PRIOR = 2.0  # pseudo-votes at the overall up rate, so few neighbours say little
+_NUMERIC = frozenset((*NUMERIC, *LOOK_NAMES, LIKED))
 FLAGS: tuple[str, ...] = ()  # was ("kneepuck", "red_lamp", "gopro_gps")
 USE_MISSING_FLAGS = False
 USE_CATEGORIES = False  # theme, pace, camera, event type
@@ -71,6 +97,11 @@ NAMES = {
     "turn_rate_max": "sharpest turn", "cornering_share": "time in corners", "lean_max": "deepest lean",
     "rider_share": "time with a rider in view", "group_share": "time with a group in view",
     "closing": "closing in on a rider", "kneepuck": "knee down", "red_lamp": "red signal lamp", "gopro_gps": "GoPro GPS",
+    "look_track": "looks like racing on track (vs paddock)", "look_corner": "looks like leaning into a corner",
+    "look_close": "looks like a rider right ahead", "look_group": "looks like a group racing",
+    "look_kerb": "looks like kerbs beside the bike", "look_offtrack": "looks like grass or gravel",
+    "look_cockpit": "looks like the dash fills the view", "look_sharp": "looks sharp and well lit",
+    LIKED: "looks like moments you voted up",
 }
 
 
@@ -79,7 +110,7 @@ def vectorize(features: dict) -> dict[str, float]:
     missing one gets a ``missing:`` flag instead), yes/no as 0/1, and one
     flag per theme, pace, camera and event type."""
     out: dict[str, float] = {}
-    for name in NUMERIC:
+    for name in (*NUMERIC, *LOOK_NAMES):
         value = features.get(name)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
             out[name] = float(value)
@@ -119,17 +150,36 @@ def _sigmoid(z: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-np.clip(z, -30, 30)))
 
 
-def _fit(x: np.ndarray, y: np.ndarray, w: np.ndarray, l2: float = L2) -> tuple[np.ndarray, float]:
-    """Logistic regression by gradient descent; *x* standardized."""
+@dataclass
+class Pairs:
+    """Comparisons for ``_fit``: standardized inputs of each a and b,
+    target P(a better) (1, 0 or 0.5 for equal) and weight."""
+
+    xa: np.ndarray
+    xb: np.ndarray
+    t: np.ndarray
+    w: np.ndarray
+
+
+def _fit(
+    x: np.ndarray, y: np.ndarray, w: np.ndarray, l2: float = L2, pairs: Pairs | None = None
+) -> tuple[np.ndarray, float]:
+    """Logistic regression by gradient descent; *x* standardized. With
+    *pairs*, a Bradley-Terry loss on score differences is added (the bias
+    cancels out of it)."""
     n, d = x.shape
     coef = np.zeros(d)
     bias = 0.0
-    total = w.sum()
+    diff = pairs.xa - pairs.xb if pairs is not None and len(pairs.t) else None
+    total = w.sum() + (pairs.w.sum() if diff is not None else 0.0)
     lr = 0.5
     for _ in range(STEPS):
         p = _sigmoid(x @ coef + bias)
         err = (p - y) * w
-        coef -= lr * (x.T @ err / total + l2 * coef / total)
+        grad = x.T @ err
+        if diff is not None:
+            grad = grad + diff.T @ ((_sigmoid(diff @ coef) - pairs.t) * pairs.w)
+        coef -= lr * (grad / total + l2 * coef / total)
         bias -= lr * err.sum() / total
     return coef, bias
 
@@ -164,37 +214,157 @@ def _within_day_auc(y: np.ndarray, p: np.ndarray, days: np.ndarray) -> float | N
 
 
 @dataclass
+class Refs:
+    """The voted moments with a picture, for ``looks_liked``: unit vectors,
+    labels, sample weights and days."""
+
+    vecs: np.ndarray
+    y: np.ndarray
+    w: np.ndarray
+    days: list
+    # The picture model the vectors come from (``tags.picture_model``): a
+    # moment's vector from another model is another space, even at the same
+    # length, and gets no looks_liked. None (models stored before): any.
+    picture_model: str | None = None
+
+    @classmethod
+    def build(cls, feats: list[dict], y: np.ndarray, w: np.ndarray) -> Refs | None:
+        from videobrowser.pictures import model_in_use
+        from videobrowser.tags import picture_model
+
+        keep = [i for i, f in enumerate(feats) if f.get("picture")]
+        model = model_in_use({str(i): picture_model(feats[i]) for i in keep})
+        keep = [i for i in keep if picture_model(feats[i]) == model]
+        if not keep:
+            return None
+        found = {i: _unit(unpack(feats[i]["picture"])) for i in keep}
+        # One embedding space: vectors of another picture model (another
+        # length) are left out.
+        sizes = [v.shape[0] for v in found.values()]
+        size = max(set(sizes), key=lambda n: (sizes.count(n), n))
+        keep = [i for i in keep if found[i].shape[0] == size]
+        if len(keep) < KNN_MIN or len({float(y[i]) for i in keep}) < 2:
+            return None
+        vecs = np.stack([found[i] for i in keep])
+        return cls(vecs, y[keep].astype(float), w[keep].astype(float), [feats[i].get("day") for i in keep], model)
+
+    def looks_liked(self, features: dict) -> float | None:
+        """Weighted up share of the ``KNN_K`` most alike voted moments from
+        other days than *features*' own (a moment without a day leaves out
+        only its own picture), pulled towards the overall up rate."""
+        if not features.get("picture"):
+            return None
+        if self.picture_model is not None:
+            from videobrowser.tags import picture_model
+
+            if picture_model(features) != self.picture_model:
+                return None
+        v = _unit(unpack(features["picture"]))
+        if v.shape[0] != self.vecs.shape[1]:
+            return None
+        sim = self.vecs @ v
+        day = features.get("day")
+        other = np.array([d != day for d in self.days]) if day else sim < 0.9999
+        if not other.any():
+            return None
+        idx = np.flatnonzero(other)
+        top = idx[np.argsort(-sim[idx])[:KNN_K]]
+        wt = np.exp((sim[top] - sim[top].max()) / KNN_TAU) * self.w[top]
+        base = float(np.average(self.y, weights=self.w))
+        return float((wt @ self.y[top] + KNN_PRIOR * base) / (wt.sum() + KNN_PRIOR))
+
+    def to_json(self) -> dict:
+        from videobrowser.pictures import pack
+
+        return {
+            "vecs": [pack(v) for v in self.vecs], "y": self.y.tolist(), "w": self.w.tolist(), "days": self.days,
+            "picture_model": self.picture_model,
+        }
+
+    @classmethod
+    def from_json(cls, data: dict) -> Refs:
+        return cls(
+            np.stack([unpack(v) for v in data["vecs"]]), np.array(data["y"], dtype=float),
+            np.array(data["w"], dtype=float), list(data["days"]), data.get("picture_model"),
+        )
+
+
+def _unit(v: np.ndarray) -> np.ndarray:
+    n = float(np.linalg.norm(v))
+    return v / n if n > 0 else v
+
+
+def inputs(features: dict, refs: Refs | None, tagset=None) -> dict[str, float]:
+    """``vectorize`` plus ``looks_liked`` when there are voted pictures, and
+    the picture's tag probabilities with a *tagset* (``tags.TagSet``)."""
+    vec = vectorize(features)
+    if refs is not None:
+        liked = refs.looks_liked(features)
+        if liked is not None:
+            vec[LIKED] = liked
+    if tagset is not None:
+        vec.update(tagset.inputs(features))
+    return vec
+
+
+def _numeric(name: str) -> bool:
+    """A number (missing: the average), not a yes/no flag (missing: 0)."""
+    return name in _NUMERIC or name.startswith("tag_")
+
+
+@dataclass
 class Model:
     names: list[str]
     coef: np.ndarray
     bias: float
     mean: np.ndarray
     std: np.ndarray
+    refs: Refs | None = None
+    tagset: object | None = None  # tags.TagSet
 
-    def predict(self, features: dict) -> float:
-        vec = vectorize(features)
+    def standardized(self, features: dict) -> np.ndarray:
+        """The moment's inputs as the weights see them."""
+        vec = inputs(features, self.refs, self.tagset)
         # A number the moment lacks (no GPS, say) counts as an average one, not
         # as 0, which would make "no GPS" look like a very slow bike.
-        x = np.array([vec.get(n, self.mean[i] if n in _NUMERIC else 0.0) for i, n in enumerate(self.names)])
-        return float(_sigmoid(np.array([((x - self.mean) / self.std) @ self.coef + self.bias]))[0])
+        x = np.array([vec.get(n, self.mean[i] if _numeric(n) else 0.0) for i, n in enumerate(self.names)])
+        return (x - self.mean) / self.std
+
+    def predict(self, features: dict) -> float:
+        return float(_sigmoid(np.array([self.standardized(features) @ self.coef + self.bias]))[0])
 
     def to_json(self) -> dict:
-        return {
+        out = {
             "names": self.names, "coef": self.coef.tolist(), "bias": self.bias,
             "mean": self.mean.tolist(), "std": self.std.tolist(),
         }
+        if self.refs is not None:
+            out["refs"] = self.refs.to_json()
+        if self.tagset is not None:
+            out["tags"] = self.tagset.to_json()
+        return out
 
     @classmethod
     def from_json(cls, data: dict) -> Model:
+        from videobrowser.tags import TagSet
+
         return cls(
             list(data["names"]), np.array(data["coef"], dtype=float), float(data["bias"]),
             np.array(data["mean"], dtype=float), np.array(data["std"], dtype=float),
+            Refs.from_json(data["refs"]) if data.get("refs") else None,
+            TagSet.from_json(data["tags"]) if data.get("tags") else None,
         )
 
 
 def training_set(db: RatingsDB) -> tuple[list[dict], np.ndarray, np.ndarray, list[str]]:
     """(feature snapshots, labels 1/0, sample weights, day of each) of every
     moment whose latest vote is its own up or down."""
+    feats, y, w, days, _ = training_rows(db)
+    return feats, y, w, days
+
+
+def training_rows(db: RatingsDB) -> tuple[list[dict], np.ndarray, np.ndarray, list[str], list[set]]:
+    """``training_set`` plus each moment's quick tags."""
     rows = db.conn.execute(
         """
         SELECT c.features, c.date_label, v.vote, v.tags FROM clips c
@@ -206,24 +376,80 @@ def training_set(db: RatingsDB) -> tuple[list[dict], np.ndarray, np.ndarray, lis
         WHERE v.vote != 0 AND v.inherited_from IS NULL
         """
     ).fetchall()
-    feats, labels, weights, days = [], [], [], []
+    feats, labels, weights, days, tag_sets = [], [], [], [], []
     for row in rows:
         feats.append(json.loads(row["features"] or "{}"))
         days.append(row["date_label"])
         labels.append(1.0 if row["vote"] > 0 else 0.0)
         tags = json.loads(row["tags"] or "[]")
         weights.append(max([1.0, *(TAG_WEIGHT.get(t, 1.0) for t in tags)]))
-    return feats, np.array(labels), np.array(weights), days
+        tag_sets.append(set(tags))
+    return feats, np.array(labels), np.array(weights), days, tag_sets
 
 
-def fit(feats: list[dict], y: np.ndarray, w: np.ndarray | None = None) -> Model:
+@dataclass
+class Comparison:
+    """One A-vs-B comparison: the two moments' feature snapshots and days,
+    and the result (1: a better, -1: b better, 0: equal)."""
+
+    a: dict
+    b: dict
+    result: int
+    days: tuple[str, str]
+
+    @property
+    def target(self) -> float:
+        return {1: 1.0, -1: 0.0}.get(self.result, 0.5)
+
+
+def comparison_set(db: RatingsDB) -> list[Comparison]:
+    """Every comparison of two known moments (``ratings.compare``)."""
+    rows = db.conn.execute(
+        """
+        SELECT ca.features AS fa, cb.features AS fb, ca.date_label AS da, cb.date_label AS dbb, x.result
+        FROM comparisons x JOIN clips ca ON ca.clip_key = x.a JOIN clips cb ON cb.clip_key = x.b
+        ORDER BY x.compared_at, x.id
+        """
+    ).fetchall()
+    return [
+        Comparison(json.loads(r["fa"] or "{}"), json.loads(r["fb"] or "{}"), int(r["result"]), (r["da"], r["dbb"]))
+        for r in rows
+    ]
+
+
+def fit(
+    feats: list[dict],
+    y: np.ndarray,
+    w: np.ndarray | None = None,
+    pairs: list[Comparison] | None = None,
+    tags: list[set] | None = None,
+) -> Model:
+    """*pairs*: A-vs-B comparisons (Bradley-Terry term). *tags*: each
+    moment's quick tags, to learn them from the pictures (``tags.build``)
+    and use their probabilities as inputs."""
     w = np.ones(len(y)) if w is None else w
-    vecs = [vectorize(f) for f in feats]
+    refs = Refs.build(feats, y, w)
+    tagset, held = None, [{} for _ in feats]
+    if tags is not None and any(tags):
+        from videobrowser.tags import build as build_tags
+
+        tagset, held = build_tags(feats, tags, [f.get("day") or "?" for f in feats])
+    # Each voted moment's own looks_liked and tag values come from other
+    # days' votes, as they will for a new day.
+    vecs = [{**inputs(f, refs), **h} for f, h in zip(feats, held)]
     names = sorted({k for v in vecs for k in v})
+    # The picture inputs join once half the votes carry them; until then
+    # they would mostly stand for "the days that have pictures".
+    names = [
+        n for n in names
+        if n not in (*LOOK_NAMES, LIKED) or 2 * sum(1 for v in vecs if n in v) >= len(vecs)
+    ]
+    if LIKED not in names:
+        refs = None
     # Numbers a moment lacks are NaN here: left out of the mean and spread,
     # then filled with the mean (0 once standardised).
     x = np.array(
-        [[v.get(n, np.nan if n in _NUMERIC else 0.0) for n in names] for v in vecs], dtype=float
+        [[v.get(n, np.nan if _numeric(n) else 0.0) for n in names] for v in vecs], dtype=float
     ) if names else np.zeros((len(vecs), 0))
     if len(x):
         seen = ~np.isnan(x)
@@ -235,8 +461,17 @@ def fit(feats: list[dict], y: np.ndarray, w: np.ndarray | None = None) -> Model:
     else:
         mean, std = np.zeros(len(names)), np.ones(len(names))
     std = np.where(std > 1e-9, std, 1.0)
-    coef, bias = _fit((x - mean) / std, y, w)
-    return Model(names, coef, bias, mean, std)
+    model = Model(names, np.zeros(len(names)), 0.0, mean, std, refs, tagset)
+    data = None
+    if pairs:
+        data = Pairs(
+            np.array([model.standardized(c.a) for c in pairs]).reshape(len(pairs), len(names)),
+            np.array([model.standardized(c.b) for c in pairs]).reshape(len(pairs), len(names)),
+            np.array([c.target for c in pairs]),
+            np.full(len(pairs), PAIR_WEIGHT),
+        )
+    model.coef, model.bias = _fit((x - mean) / std, y, w, pairs=data)
+    return model
 
 
 def _day_folds(days: list[str], folds: int) -> list[np.ndarray]:
@@ -252,13 +487,23 @@ def _day_folds(days: list[str], folds: int) -> list[np.ndarray]:
 
 
 def cross_validate(
-    feats: list[dict], y: np.ndarray, w: np.ndarray, days: list[str] | None = None, folds: int = FOLDS
+    feats: list[dict],
+    y: np.ndarray,
+    w: np.ndarray,
+    days: list[str] | None = None,
+    folds: int = FOLDS,
+    pairs: list[Comparison] | None = None,
+    tags: list[set] | None = None,
 ) -> dict:
     """Accuracy and AUC on held-out votes, None when too few. With *days*
     (and at least ``MIN_DAYS`` of them) whole days are held out, so the model
     is tested on days it has not seen (``cv_by`` "day"); otherwise random
-    folds (``cv_by`` "random"), which flatter it."""
+    folds (``cv_by`` "random"), which flatter it. *pairs* train each fold
+    when neither moment lies on a held-out day; with whole days held out,
+    the comparisons on held-out days give ``cv_pair_accuracy`` (equal ones
+    left out)."""
     n = len(y)
+    pairs = pairs or []
     by_day = days is not None and len(set(days)) >= MIN_DAYS
     meta = {"cv_by": "day" if by_day else "random"}
     if n < folds * 2 or len(set(y.tolist())) < 2:
@@ -269,32 +514,52 @@ def cross_validate(
         order = np.random.default_rng(0).permutation(n)
         tests = [order[k::folds] for k in range(folds)]
     preds = np.full(n, np.nan)
+    right = judged = 0
     for test in tests:
         train = np.setdiff1d(np.arange(n), test)
         if len(set(y[train].tolist())) < 2:
             continue
-        model = fit([feats[i] for i in train], y[train], w[train])
+        held = {days[i] for i in test} if by_day else set()
+        model = fit(
+            [feats[i] for i in train], y[train], w[train],
+            [c for c in pairs if not held & set(c.days)] if by_day else pairs,
+            [tags[i] for i in train] if tags is not None else None,
+        )
         preds[test] = [model.predict(feats[i]) for i in test]
+        for c in pairs:
+            if by_day and c.result and set(c.days) <= held:
+                judged += 1
+                right += (model.predict(c.a) > model.predict(c.b)) == (c.result > 0)
     ok = ~np.isnan(preds)
     if not ok.any():
         return {"cv_accuracy": None, "cv_auc": None, **meta}
     auc = _within_day_auc(y[ok], preds[ok], np.array(days)[ok]) if by_day else _auc(y[ok], preds[ok])
-    return {
+    out = {
         "cv_accuracy": round(float(((preds[ok] >= 0.5) == (y[ok] == 1)).mean()), 3),
         "cv_auc": None if auc is None else round(auc, 3),
         **meta,
     }
+    if judged:
+        out["cv_pair_accuracy"] = round(right / judged, 3)
+        out["cv_pairs"] = judged
+    return out
 
 
 def train(db: RatingsDB) -> dict | None:
     """Fit a model on the votes, store it as a new version, make it the one
     in use and score every moment with it. None with too few votes (or all
     one way)."""
-    feats, y, w, days = training_set(db)
+    feats, y, w, days, tags = training_rows(db)
     if len(y) < MIN_VOTES or len(set(y.tolist())) < 2:
         return None
-    model = fit(feats, y, w)
-    metrics = {"n": int(len(y)), "up": int(y.sum()), "down": int(len(y) - y.sum()), **cross_validate(feats, y, w, days)}
+    pairs = comparison_set(db)
+    model = fit(feats, y, w, pairs, tags)
+    metrics = {
+        "n": int(len(y)), "up": int(y.sum()), "down": int(len(y) - y.sum()), "pairs": len(pairs),
+        **cross_validate(feats, y, w, days, pairs=pairs, tags=tags),
+    }
+    if model.tagset is not None:
+        metrics["tags"] = model.tagset.report
     cur = db.conn.execute(
         "INSERT INTO models(trained_at, n_votes, weights, metrics) VALUES (?, ?, ?, ?)",
         (datetime.now(timezone.utc).isoformat(timespec="seconds"), int(len(y)),
@@ -350,6 +615,8 @@ def explain(model: Model, top: int = 12) -> list[str]:
 
 
 def _plain(name: str) -> str:
+    if name.startswith("tag_"):
+        return f"looks like \"{name[4:].replace('_', ' ')}\" (picture)"
     if name.startswith("missing:"):
         return f"no {NAMES.get(name[8:], name[8:])} stored"
     if "=" in name:

@@ -11,7 +11,8 @@ day on one clock (``sync.py``), groups events into themed moments
 - ``shorts/YYYY-MM-DD/moments.json``: what was found, for checking by hand
 
 A short is a folder of its source clips, numbered in order, to put together
-in an editor (joining them with ffmpeg clicks in the sound). ``klip.txt``
+in an editor; ``--render`` also joins them into one .mp4 without clicks in
+the sound and writes a Final Cut timeline (``cuts.py``). ``klip.txt``
 lists which part of each clip the moment covers. Each piece is the vertical
 follow-cam clip that covers it (crop and HUD included), copied whole. A piece
 no vertical clip covers (a rear-camera hand-over that did not make the clip
@@ -31,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -43,6 +45,7 @@ import numpy as np
 from videobrowser.db import ScanDB
 from videobrowser.events import ClipWindow
 from videobrowser.motion import DEFAULT_THRESHOLD, TRACK_MOTION
+from videobrowser.pictures import DEFAULT_DEDUP
 from videobrowser.probe import ProbeError, local_date_label, probe
 from videobrowser.sync import CameraClock, ChapterRef, align, parallel
 from videobrowser.telemetry import DEFAULT_MIN_TRACK_KMH, STOPPED_KMH
@@ -280,6 +283,22 @@ class DayData:
     # recording id -> the scan's rider box rows (``ScanDB.tracks``), inside
     # its clip windows: what a piece cut from source follows.
     tracks: dict = field(default_factory=dict)
+    # The scan database and the recordings in it with pictures
+    # (``pictures.py``), read per moment: all of a day's vectors would not
+    # fit in memory comfortably.
+    picture_db: Path | None = None
+    picture_model: str | None = None
+    with_pictures: set = field(default_factory=set)
+
+    def pictures_between(self, rid: str, t0: float, t1: float) -> list[tuple]:
+        """(t, vector bytes, looks JSON) the scan stored for *rid* in *t0*..*t1*."""
+        if self.picture_db is None or rid not in self.with_pictures:
+            return []
+        rows = _picture_conn(str(self.picture_db)).execute(
+            "SELECT t, vec, looks FROM pictures WHERE recording_id = ? AND t >= ? AND t <= ? ORDER BY t",
+            (rid, t0, t1),
+        )
+        return [tuple(r) for r in rows]
 
     def facing(self, rid: str) -> str:
         """Which way the camera looks: scene flow when the scan had it, else
@@ -297,9 +316,20 @@ class DayData:
         return float(undated.index(rid) * UNDATED_LANE_S)
 
 
+@lru_cache(maxsize=4)
+def _picture_conn(path: str) -> sqlite3.Connection:
+    """A read-only connection for ``DayData.pictures_between``, kept open."""
+    return sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, check_same_thread=False)
+
+
 def load_days(db: ScanDB, out_dir: Path) -> dict[str, DayData]:
     days: dict[str, DayData] = {}
+    copied = db.copies()
+    if copied:
+        print(f"shorts: {len(copied)} recording(s) left out as copies of another (videobrowser copies)")
     for row in db.recording_metas():
+        if row["recording_id"] in copied:
+            continue
         chapters = [
             ChapterRef(Path(c["path"]), float(c["offset"]), float(c["duration"]))
             for c in json.loads(row["chapters"])
@@ -329,6 +359,16 @@ def load_days(db: ScanDB, out_dir: Path) -> dict[str, DayData]:
     for rid, samples in db.vehicles().items():
         if rid in owner:
             owner[rid].vehicles[rid] = samples
+    from videobrowser.pictures import model_in_use
+
+    # One embedding space: recordings embedded with another --picture-model
+    # count as without pictures.
+    picture_model = model_in_use(db.picture_models())
+    for rid in db.recordings_with_pictures(picture_model):
+        if rid in owner:
+            owner[rid].picture_db = db.path
+            owner[rid].picture_model = picture_model
+            owner[rid].with_pictures.add(rid)
     for rid, day in owner.items():
         rows = db.tracks(rid)
         if rows:
@@ -1265,7 +1305,29 @@ def moment_features(m: Moment, day: DayData, min_speed: float = DEFAULT_MIN_TRAC
         features["hour"] = int(_into_local(m.utc_start, "%H"))
     features.update(_motion_features(m, day))
     features.update(_rider_features(m, day))
+    features.update(_picture_features(m, day))
     return features
+
+
+def _picture_features(m: Moment, day: DayData) -> dict:
+    """What the picture looks like over the moment (``pictures.py``): each
+    look's mean and the mean image vector, plus the day, so the learned
+    score compares a moment only with other days' votes."""
+    from videobrowser.pictures import moment_picture
+
+    if not hasattr(day, "pictures_between"):
+        return {}
+    rows = [
+        row
+        for s in m.segments
+        for row in day.pictures_between(s.recording_id, s.t_start - 0.5, s.t_end + 0.5)
+    ]
+    out = moment_picture(rows)
+    if out:
+        out["day"] = day.date_label
+        if getattr(day, "picture_model", None):
+            out["picture_model"] = day.picture_model
+    return out
 
 
 # Turn rate (deg/s) from which a stretch counts as a corner.
@@ -1413,6 +1475,97 @@ def learned_scores(moments: list[Moment], day: DayData, scorer, min_speed: float
         m.score = scorer.blend(p, rank[id(m)])
         m.why.append(f"learned score {p:.0%} (counts {scorer.weight:.0%})")
     return known
+
+
+def picture_tag_moments(moments: list[Moment], known: dict, scorer, left_out: list[Moment]) -> list[Moment]:
+    """Act on the quick tags the picture is sure of (``tags.py``, learned
+    with the score): a moment it calls the paddock or a bad picture with
+    ``tags.SURE`` or more goes to *left_out*, one it calls the wrong theme
+    goes to the mixed action shorts, as the rated tags do (``apply_tags``).
+    Own crashes and off-tracks, and moments a "crash seen" tag keeps, are
+    left alone. *known*: ``learned_scores``' result."""
+    from videobrowser.tags import LEAVE_OUT, SURE
+
+    tagset = getattr(getattr(scorer, "model", None), "tagset", None)
+    if tagset is None:
+        return moments
+    kept: list[Moment] = []
+    gone = moved = 0
+    for m in moments:
+        probs = tagset.predict(known[id(m)][0])
+        if m.keep or m.theme in ACTION_EXEMPT_THEMES:
+            kept.append(m)
+            continue
+        sure = [(t, probs[t]) for t in LEAVE_OUT if probs.get(t, 0.0) >= SURE]
+        if sure:
+            tag, p = sure[0]
+            m.why.append(f"left out: probably {tag} {p:.0%} (picture)")
+            left_out.append(m)
+            gone += 1
+            continue
+        p = probs.get(WRONG_THEME_TAG, 0.0)
+        if p >= SURE and m.theme not in ("action", "clip"):
+            m.why.append(f"was {m.theme}: probably wrong theme {p:.0%} (picture)")
+            m.theme = "action"
+            moved += 1
+        kept.append(m)
+    if gone or moved:
+        print(f"  picture tags: {gone} moment(s) left out, {moved} moved to action")
+    return kept
+
+
+WRONG_THEME_TAG = "wrong theme"
+
+
+def drop_lookalikes(
+    moments: list[Moment], known: dict, threshold: float, left_out: list[Moment]
+) -> list[Moment]:
+    """*moments* without those whose picture looks like a better one of the
+    same day: best score first, a moment goes to *left_out* when the
+    similarity of its day-centred picture vector (``pictures.
+    centred_similarity``) to one already kept is *threshold* or more.
+    Moments without a picture, own crashes and off-tracks, and moments a
+    tag keeps are never left out (they still count as kept). A day with
+    fewer than ``DEDUP_MIN_MOMENTS`` pictures is left as it is. *known*:
+    ``learned_scores``' result (the picture is in its features)."""
+    from videobrowser.pictures import DEDUP_MIN_MOMENTS, centred_similarity, unit, unpack
+
+    with_pic = []
+    for m in moments:
+        pic = known[id(m)][0].get("picture")
+        if pic:
+            try:
+                with_pic.append((m, unit(unpack(pic))))
+            except ValueError:
+                continue
+    if len(with_pic) < DEDUP_MIN_MOMENTS:
+        return moments
+    size = max({v.shape[0] for _, v in with_pic}, key=[v.shape[0] for _, v in with_pic].count)
+    with_pic = [(m, v) for m, v in with_pic if v.shape[0] == size]
+    sim = centred_similarity(np.stack([v for _, v in with_pic]))
+    index = {id(m): i for i, (m, _) in enumerate(with_pic)}
+    kept_idx: list[int] = []
+    dropped: set[int] = set()
+    for m in sorted(moments, key=lambda m: -m.score):
+        i = index.get(id(m))
+        if i is None:
+            continue
+        exempt = m.keep or m.theme in ACTION_EXEMPT_THEMES
+        best = max(kept_idx, key=lambda k: sim[i, k], default=None)
+        if not exempt and best is not None and sim[i, best] >= threshold:
+            other = with_pic[best][0]
+            seg = other.segments[0]
+            m.why.append(
+                f"dropped: looks like {other.theme} at {_clock_label(other.utc_start)} "
+                f"({seg.recording_id} @ {seg.t_start:.0f} s), similarity {sim[i, best]:.2f}"
+            )
+            left_out.append(m)
+            dropped.add(id(m))
+            continue
+        kept_idx.append(i)
+    if dropped:
+        print(f"  look-alikes: {len(dropped)} moment(s) left out (--dedup {threshold:g})")
+    return [m for m in moments if id(m) not in dropped]
 
 
 def skip_low_scores(
@@ -1581,6 +1734,8 @@ def collect_short(
     jobs: int = 1,
     names: dict[int, list[str]] | None = None,
     starts: dict[str, float] | None = None,
+    finished: bool = False,
+    path_map: list[tuple[str, str]] | None = None,
 ) -> Path | None:
     """Folder with the source clips of *plan*, in order, for editing by hand.
 
@@ -1589,12 +1744,16 @@ def collect_short(
     is cut from the GoPro files, *jobs* of those cuts at a time. ``klip.txt``
     lists each file with the part the plan would use. *names*, when given,
     gets each moment's file names by its index in ``plan.moments``, and
-    *starts* each file's first frame on the day's clock.
+    *starts* each file's first frame on the day's clock. *finished*: also
+    write the short as one .mp4 and a Final Cut timeline (``cuts.py``),
+    *path_map* rewriting the original files' paths in the latter.
     """
     dest.mkdir(parents=True, exist_ok=True)
     lines = [f"{plan.name}: {len(plan.moments)} moments, {plan.duration:.0f} s", ""]
     copied: dict[Path, str] = {}
     cuts: list[tuple[Segment, str]] = []
+    pieces: list[tuple[str, float, float]] = []  # file name, start in it, seconds
+    sources: list[tuple[Segment, float, float, str]] = []  # recording span of each piece
     for i, moment in enumerate(plan.moments, start=1):
         for j, segment in enumerate(moment.segments):
             cam = day.facing(segment.recording_id)
@@ -1607,6 +1766,7 @@ def collect_short(
                     cuts.append((segment, name))
                     use = "whole file"
                     file_t0 = segment.t_start
+                    start, duration = 0.0, segment.duration
                 else:
                     src, start, duration, file_t0 = found
                     name = copied.get(src) or f"{stem}_{src.name}"
@@ -1614,6 +1774,8 @@ def collect_short(
                         shutil.copy2(src, dest / name)
                         copied[src] = name
                     use = f"{start:.1f}-{start + duration:.1f} s"
+                pieces.append((name, start, duration))
+                sources.append((segment, file_t0 + start, duration, stem))
             except Exception as exc:
                 # All or nothing: an incomplete folder must not replace a whole one.
                 raise RuntimeError(f"{segment.recording_id}@{segment.t_start:.0f}s: {exc}") from exc
@@ -1642,8 +1804,45 @@ def collect_short(
     else:
         for item in cuts:
             cut(item)
+    if finished:
+        finish_short(plan.name, day, dest, pieces, sources, path_map)
+        lines += ["", f"{plan.name}.mp4: the finished short; {plan.name}.fcpxml: the same cut for Final Cut"]
     (dest / "klip.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return dest
+
+
+def source_pieces(day: DayData, segment: Segment, t0: float, seconds: float, name: str) -> list:
+    """The original files' parts that hold *seconds* from *t0* of
+    *segment*'s recording (more than one where it crosses a chapter)."""
+    from videobrowser.cuts import SourcePiece
+
+    clock = day.clocks[segment.recording_id]
+    rotation = day.rotations.get(segment.recording_id, 0)
+    end = min(t0 + seconds, clock.duration)
+    out = []
+    for chapter in clock.chapters:
+        lo = max(t0, chapter.offset)
+        hi = min(end, chapter.offset + chapter.duration)
+        if hi - lo >= 0.04:
+            out.append(SourcePiece(Path(chapter.path), lo - chapter.offset, hi - lo, name, rotation))
+    return out
+
+
+def finish_short(
+    name: str,
+    day: DayData,
+    dest: Path,
+    pieces: list[tuple[str, float, float]],
+    sources: list[tuple[Segment, float, float, str]],
+    path_map: list[tuple[str, str]] | None = None,
+) -> None:
+    """``<name>.mp4`` and ``<name>.fcpxml`` in *dest* (``cuts.py``)."""
+    from videobrowser.cuts import Piece, render_short, write_fcpxml
+
+    render_short([Piece(dest / f, start, seconds) for f, start, seconds in pieces], dest / f"{name}.mp4")
+    originals = [p for seg, t0, seconds, stem in sources for p in source_pieces(day, seg, t0, seconds, stem)]
+    if originals:
+        write_fcpxml(name, originals, dest / f"{name}.fcpxml", path_map)
 
 
 # --- index page ------------------------------------------------------------
@@ -1775,8 +1974,16 @@ def build_shorts(
     explore: float = 0.1,
     corners: bool = True,
     extra_angle: bool = True,
+    finished: bool = False,
+    path_map: list[tuple[str, str]] | None = None,
+    picture_tags: bool = True,
+    dedup: float = DEFAULT_DEDUP,
 ) -> dict[str, list[Path]]:
-    """*corners*: add moments around the sharpest corners of the front
+    """*finished*: also write each short as one .mp4 and a Final Cut
+    timeline (``cuts.py``; *path_map* for the latter). *picture_tags*: act on
+    the quick tags the picture is sure of (``picture_tag_moments``). *dedup*:
+    leave out moments that look like a better one of the same day
+    (``drop_lookalikes``; 0 keeps them). *corners*: add moments around the sharpest corners of the front
     cameras (``corner_moments``). *ratings*: register the day's moments and their files in the local
     ratings database (``ratings.py``). *min_score* / *top* / *explore*:
     skip moments the learned score rates low (``learn.gate``)."""
@@ -1845,7 +2052,11 @@ def build_shorts(
         if any(tag_spans.values()):
             moments = apply_tags(moments, day, tag_spans)
         known = learned_scores(moments, day, scorer, min_speed)
+        if picture_tags:
+            moments = picture_tag_moments(moments, known, scorer, left_out)
         moments = skip_low_scores(moments, day, known, left_out, min_score, top, explore, min_speed)
+        if dedup > 0:
+            moments = drop_lookalikes(moments, known, dedup, left_out)
         plans = plan_shorts(moments, max_seconds, max_action_shorts)
         day_dir = out_dir / "shorts" / label
         day_dir.mkdir(parents=True, exist_ok=True)
@@ -1888,7 +2099,10 @@ def build_shorts(
                 names: dict[int, list[str]] = {}
                 starts: dict[str, float] = {}
                 try:
-                    path = collect_short(plan, day, partial, jobs=jobs, names=names, starts=starts)
+                    path = collect_short(
+                        plan, day, partial, jobs=jobs, names=names, starts=starts,
+                        finished=finished, path_map=path_map,
+                    )
                 except Exception as exc:
                     print(f"  [short {n} of {len(plans)}] {plan.name} failed: {exc}")
                     shutil.rmtree(partial, ignore_errors=True)

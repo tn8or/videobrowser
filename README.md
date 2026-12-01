@@ -50,6 +50,9 @@ source .venv/bin/activate
 # core + overlay rendering
 pip install -e .
 
+# optional: picture embeddings for the learned score (see "Pictures")
+pip install -e ".[pictures]"
+
 # optional: RaceBox session auto-download
 pip install -e ".[fetch]"
 playwright install chromium
@@ -233,6 +236,7 @@ track days.
 | `--conf` | 0.25 | YOLO confidence threshold |
 | `--exclude` | none | Repeatable; skip files/folders whose path contains the text |
 | `--date YYYY-MM-DD` | all days | Repeatable; only scan recordings from that day |
+| `--only TEXT` | all files | Repeatable; only files whose path contains the text (rescan some files under the same input folder, so they keep their ids) |
 | `--follow-links` | off | Include linked files that point outside the input folders (skipped links are listed in the output) |
 | `--previews` | 8 | Annotated preview JPEGs per recording |
 | `--max-clip-seconds` | 24 | Max clip window length |
@@ -256,8 +260,19 @@ for the complete list.
 ## Shorts
 
 `scan` works through the recordings oldest first (by file creation time).
+A file whose metadata has no date (a Final Cut export) goes by the date and
+time in its name, as local time: "RaceBox Track Sessionon 24-05-2025
+11-20.csv.mov" starts 24 May 2025 11:20 in Denmark, where the RaceBox
+session of that name starts; scan then lays it on the RaceBox log as it does
+any recording without GPS. Without either it lands on the day `unknown`.
+Files whose picture has an alpha channel are skipped: those are graphics
+made to lay over footage (RaceBox's data overlay rendered to ProRes 4444 for
+Final Cut, named like the session), not camera footage.
 Copies of the same recording in several folders (same start time, length and
-file sizes) are scanned once. `videobrowser shorts -o output` then builds the
+file sizes) are scanned once. A file scan cannot read is listed and skipped;
+a 1067-byte "macOS symlink to ..." is a link a Mac wrote on the share (for
+instance into a Final Cut library's `__AsyncCopying`), not a damaged video:
+the footage is wherever it points, or in a copy elsewhere. `videobrowser shorts -o output` then builds the
 shorts of every scanned day (`--date` for one). Run `verticals` first so the
 shorts can copy whole vertical clips; without them every piece is cut from
 the source. Each short is a folder of the day's 9:16
@@ -271,6 +286,8 @@ shorts/2026-08-01/
     02a_104501_overtake_front_<clip>.mp4   # one moment, two cameras
     02b_104501_overtake_rear.mp4
     klip.txt               # each file, its moment and the part to use
+    action-01.mp4          # with --render: the finished short
+    action-01.fcpxml       # with --render: the same cut for Final Cut Pro
   overhalinger-01/         # one series per theme (needs at least 2 moments)
   overhalet-01/
   indhentninger-01/
@@ -282,6 +299,43 @@ shorts/2026-08-01/
   index.html               # the shorts + every clip of the day, by type
   moments.json             # what was found and how each camera was synced
 ```
+
+**Look-alikes.** With pictures (`videobrowser pictures`), a moment that looks
+like a better-scored one of the same day is left out (`klip.txt` /
+`moments.json` say "dropped: looks like ..."). The test is the cosine of the
+two moments' picture vectors after taking away the day's mean vector: raw
+CLIP vectors of one day's track footage are all alike (median 0.93 between
+moments on the first 531 moments), so raw cosine cannot tell a repeat, while
+day-centred the median pair is about 0. `--dedup` sets the threshold (default
+0.9, `0` keeps them all). On those 531 moments 0.9 left out 64 (12%): 27 of
+them the same recording under 30 s from the kept one, 13 voted up, 11
+down, only 1 with the opposite vote to the moment it looks like; 0.8 would
+leave out 159 and 0.95 only 22. Moments without a picture, own crashes and
+off-tracks, and days with fewer than 5 pictured moments are never touched.
+
+**The same footage in several folders.** `videobrowser copies -o output`
+finds recordings that hold another recording's footage (Final Cut's re-wrapped
+copies, trimmed exports, a card dumped twice), from the pictures: 40 seconds
+spread over the recording must match (cosine 0.97+) seconds of another
+recording of the same day, at least 80% of them at one and the same offset.
+It lists them and the folders that hold nothing but copies, and stores them:
+`scan` then skips the copies, `shorts` leaves them out, the rating page hides
+their moments, and a vote on a copy's moment is passed on to the same seconds
+of the original. Of two copies the one best placed in time is kept (GoPro
+GPS, then RaceBox), then the longest, then a camera's own file over a Final
+Cut one. Nothing is deleted; `--dry-run` only lists.
+
+**Finished cuts.** `shorts --render` also writes each short as one 1080x1920
+`.mp4` (NVENC when the machine has it, else x264). Every piece's sound is
+re-encoded and faded in and out over 30 ms before the pieces are joined, so
+there is no click where a piece starts or ends mid-wave, and each piece's
+sound is cut or padded to its picture so they stay together. Beside it,
+`<short>.fcpxml` (FCPXML 1.9) is the same cut as a Final Cut Pro timeline
+on the original GoPro files, with their in and out points on the files' own
+timecode. Final Cut centres the 9:16 crop (`fill`); reframe it there. When
+Final Cut runs on another machine, `--fcp-path-map FROM=TO` rewrites where
+the files are, e.g.
+`--fcp-path-map "\\192.168.50.2\FinalCutDump=/Volumes/FinalCutDump"`.
 
 **Cameras on one clock.** Every recording of a day starts from its GoPro GPS
 time. Overlapping recordings (front, rear, helmet) are then laid on top of
@@ -535,6 +589,29 @@ exists, the hand-tuned score draws the rounds). The order menu also offers
 time order, best score first and most uncertain first. `--host 0.0.0.0`
 opens it to other devices on the network (a phone on the same Wi-Fi).
 
+**Tag rounds.** "Tag rounds" in the order menu asks about the quick tags the
+picture cannot tell yet (`tags.py`): for each tag with 3 or more tagged
+moments a provisional picture model is fitted, and the round shows the 15
+unrated moments those models are least sure of (probability nearest 50%),
+the tags with the fewest examples first and taking turns. Each shows the tag
+it asks about, e.g. "great? 48%": tag it if it is, and vote either way. On
+the first votes that means "great" (24 tags) and "bad picture" (6), which
+the picture models cannot use yet.
+
+**A vs B.** The order menu's "A vs B" shows two moments of one day side by
+side: `←` the left one is better, `→` the right one, `↓` or `=` as good,
+space skips. An up/down vote says nothing about which of two good moments
+is better; this does. The pairs are the ones the model is least sure how to
+order: close scores, and pictures unlike any voted moment's (the moments'
+mean picture vectors, after `videobrowser pictures`). Pairs the votes
+already order (one up, one down), the same seconds twice, pairs skipped while
+the page runs and pairs already answered are not asked. Rounds are 10 pairs, then the score is re-weighed.
+The answers are stored in the ratings database (`comparisons`), travel with
+`ratings sync` like the votes, and train the score with them: a
+Bradley-Terry term on the score difference is added to the logistic loss,
+one comparison weighing as much as a vote. `train` reports how many
+held-out comparisons on unseen days it orders right.
+
 ### Learned score
 
 ```bash
@@ -575,6 +652,129 @@ With votes from fewer than 3 days there is no honest estimate and it counts
 0%. Your own
 crash and off-track moments always come first. Each moment's `why` says what
 the model gave it.
+
+### Pictures
+
+With the `pictures` extra installed, `scan` also embeds one frame a second
+with a CLIP image model (open_clip `ViT-B-16`, DataComp-XL weights, about
+600 MB downloaded on first use) and stores the vectors in `scan.sqlite`.
+It runs on one frame a second, next to the detector's five; `--no-pictures` leaves it out.
+Recordings scanned before this get their pictures without a rescan:
+
+```bash
+videobrowser pictures -o OUT            # every recording without pictures yet
+videobrowser shorts -o OUT              # puts them in each moment's features
+videobrowser train --explain
+```
+
+`pictures` is mostly limited by reading the files (from a NAS, say). GoPro
+files have a keyframe about every second, so only those are read, about
+half the file. Files where every frame is a keyframe (ProRes exports from
+Final Cut) are read one frame a second by seeking, with PyAV (in the
+`pictures` extra); without PyAV they are read whole.
+
+`pictures` also gives the moments in the ratings database that have no
+picture yet theirs (those only `verticals` or an older `shorts` run
+registered), so every vote can use them; `--no-ratings` leaves that out.
+
+Each moment then gets two kinds of inputs for the learned score:
+
+- **Looks**: how much the picture matches one plain description against
+  another, 0..1, with no votes needed: racing on track vs parked in the
+  paddock (`look_track`), leaning into a corner, a rider right ahead, a
+  group racing, kerbs beside the bike, grass or gravel, the dash filling
+  the view, sharp vs blurry or dark (`pictures.LOOKS`).
+- **Looks like your up votes** (`looks_liked`): the votes of the 15 voted
+  moments whose picture is most alike, from other days only, so it is judged
+  the way a new day will be. It counts from 20 voted moments with a picture.
+
+Both join the model once half the votes carry them, by the same rule as the
+other features. The model then stores the voted moments' vectors (about 1 KB
+each) with its weights.
+
+### Searching the pictures
+
+```bash
+videobrowser search "a motorcycle lying on its side in the gravel" -o OUT
+videobrowser search "two motorcycles side by side in a corner" -o OUT --date 2025-06-29 --top 10
+```
+
+The picture model also reads text, so a description is compared with every
+stored second of footage (`search.py`). Each hit is one stretch of footage
+(hits closer than 8 s count once), with its day, recording, time and the
+moment it lies in when there is one (and your vote on it). Copies
+(`videobrowser copies`) are not searched. Describe what the picture shows,
+not what it means: "a motorcycle lying in the grass by the barrier" finds a
+crash, "a great overtake" finds little. The rating page has the same search
+in its header: Enter ranks the page's moments by how well their picture
+matches, empty goes back.
+
+### Leftover rows
+
+`videobrowser cleanup -o OUT --dry-run` lists the rows in `scan.sqlite` left
+over from earlier scans, with how many rows each has per table: overlays
+(RaceBox's data overlay rendered with an alpha channel, which scan now skips,
+but whose picture vectors are still stored) and "unknown" recordings whose
+file was scanned again on its real day. It deletes nothing; there is no
+option for that yet.
+
+### Local proxies
+
+```bash
+videobrowser proxies -o OUT            # every recording; --date for one day, --jobs N at once
+```
+
+Scan and `pictures` look at 640-pixel frames but read every 4K file whole,
+often from a NAS at ~100 MB/s. `proxies` makes, once per chapter file, a copy
+at most 640 px on its long side under `OUT/proxies` (H.264, NVENC when there
+is one, a keyframe a second, no sound; about 1/30 of the original). From then
+on scan and `pictures` decode the proxy where there is one. GoPro telemetry
+and sound are still read from the original, and everything a person watches
+(verticals, horizontals, shorts, `--render`) is still cut from the original.
+Copies (`videobrowser copies`) and overlays with an alpha channel get none.
+
+### Checking the camera profiles
+
+`videobrowser profiles -o OUT` compares each recording's camera profile with
+its pictures: the "dash fills the view" look averaged over its seconds on
+track. A recording not called cockpit where that is 45% or more is listed as
+clearly wrong (all 4 looked at were onboard cameras), and a band below that
+as worth a look; the look does not tell every mount apart (cockpit cameras
+sit at 25% median, "ground" at 14%). `--write-map FILE` writes a camera map
+that keeps each recording's rotation ("cockpit@180"; `--set ID=PROFILE` adds
+one by hand), for
+
+```bash
+videobrowser scan INPUTS -o OUT --map FILE --force --only GX011399 ...
+```
+
+Which way up a picture is cannot be read from the stored vectors (CLIP's
+"upside-down photo" scores upright footage high too), so that is not checked.
+
+### Quick tags from the picture
+
+`train` also learns the quick tags from the pictures (`tags.py`): for each tag
+with at least 20 tagged moments, a small logistic regression on the moments'
+picture vectors tells the tagged ones from the voted moments with no tag. A
+tag is used only when it scores an AUC of 0.75 or more on days it has not
+seen (whole days held out, as for the learned score); `train --explain`
+lists every tag with its counts and AUC. On the first 325 votes: paddock
+0.97, wrong theme 0.90, boring 0.83 (used); great 0.42 (not); bad picture,
+wrong camera and not together have too few tags yet.
+
+The tags that are used then:
+
+- are inputs of the learned score (`tag_paddock`, ...), a voted moment's own
+  value coming from a tag model that did not see its day;
+- make `shorts` leave out a moment the picture calls the paddock (or a bad
+  picture) with 90% or more, and move one it calls the wrong theme with 90%
+  or more to the mixed action shorts, with the reason in `klip.txt`
+  ("left out: probably paddock 96% (picture)"). Own crashes and off-tracks
+  are never touched. `--no-picture-tags` turns this off;
+- show on the rating page under "why", e.g. "probably paddock 87% (picture)".
+
+The picture tells that a theme is wrong, not which one is right (the tags do
+not say that either), so a wrong theme is never turned into another theme.
 
 ### Skipping low scorers
 

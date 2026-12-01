@@ -371,8 +371,12 @@ def resolve_profile(
     # Optional explicit --map only. Filenames are not a mount signal.
     mapped = camera_map.lookup(recording_id, stem)
     if mapped:
+        # "cockpit@180": the profile turned that far (``videobrowser profiles``).
+        mapped, _, turn = mapped.partition("@")
         if mapped not in PROFILES:
             raise ValueError(f"cameras map points at unknown profile {mapped!r}")
+        if turn:
+            return replace(PROFILES[mapped], rotation=int(turn) % 360)
         return PROFILES[mapped]
     frames = list(samples or [])
     if sample is not None:

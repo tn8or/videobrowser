@@ -131,7 +131,11 @@ def decode_frames(
     src_height: int,
     rotation: int = 0,
 ) -> list[np.ndarray]:
-    """*count* consecutive scaled BGR frames from t seconds on (fewer near the end)."""
+    """*count* consecutive scaled BGR frames from t seconds on (fewer near
+    the end), from the local proxy when there is one (``proxies``)."""
+    from videobrowser.proxies import proxy_for
+
+    path = proxy_for(Path(path))
     width, height = scaled_size(src_width, src_height, max_side, rotation)
     expected = width * height * 3
 
@@ -173,6 +177,62 @@ def _split(raw: bytes, width: int, height: int) -> list[np.ndarray]:
     ]
 
 
+def keyframe_gap(path: Path, seconds: float = 6.0) -> float | None:
+    """Longest gap (s) between keyframes in the first *seconds* of *path*,
+    None if it cannot be read. GoPros put one about every second, so a
+    one-frame-a-second pass can read only those: the decoder then skips the
+    other frames' bytes, about half the file, which counts on a NAS."""
+    try:
+        out = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "packet=pts_time,flags",
+                "-read_intervals", f"%+{seconds:g}", "-of", "csv=p=0", str(path),
+            ],
+            capture_output=True, text=True, timeout=60,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    times = []
+    for line in out.splitlines():
+        pts, _, flags = line.partition(",")
+        if "K" in flags:
+            try:
+                times.append(float(pts))
+            except ValueError:
+                continue
+    times.sort()
+    if len(times) < 2:
+        return None
+    return max(b - a for a, b in zip(times, times[1:]))
+
+
+def seek_frames(path: Path, info: VideoInfo, every: float, max_side: int, rotation: int = 0) -> Iterator[Frame]:
+    """One frame every *every* seconds by seeking to it (PyAV, optional:
+    raises ImportError without it). Meant for all-intra files (ProRes):
+    each seek reads only that frame, where ``FrameDecoder`` reads the whole
+    file. A file PyAV cannot open raises ``av.error.FFmpegError``."""
+    import av
+
+    width, height = scaled_size(info.width, info.height, max_side, rotation)
+    pre_w, pre_h = (height, width) if rotation % 180 else (width, height)
+    with av.open(str(path)) as container:
+        stream = container.streams.video[0]
+        # Frame threads would decode several frames ahead of each seek.
+        stream.thread_type = "SLICE"
+        tb = stream.time_base
+        duration = info.duration or (float(container.duration) / av.time_base if container.duration else 0.0)
+        t = 0.0
+        while t < duration:
+            container.seek(int(t / tb), stream=stream, backward=True, any_frame=False)
+            for frame in container.decode(stream):
+                if frame.time is None or frame.time + 1e-3 >= t - 0.5 / max(info.fps or 25.0, 1.0):
+                    image = frame.to_ndarray(format="bgr24", width=pre_w, height=pre_h)
+                    yield Frame(t=t, image=rotate_bgr(image, rotation))
+                    break
+            t += every
+
+
 @dataclass
 class Frame:
     t: float
@@ -191,9 +251,15 @@ class FrameDecoder:
         rotation: int = 0,
         max_seconds: float | None = None,
         start: float = 0.0,
+        keyframes: bool = False,
     ) -> None:
-        """*start* (s) seeks first; frame times then count from it."""
-        self.path = path
+        """*start* (s) seeks first; frame times then count from it.
+        *keyframes*: read only the keyframes (``keyframe_gap``). A local
+        proxy of *path* is read instead when there is one (``proxies``)."""
+        from videobrowser.proxies import proxy_for
+
+        self.path = proxy_for(Path(path))
+        self.keyframes = keyframes
         self.start = max(0.0, start)
         self.info = info
         self.fps = fps
@@ -231,6 +297,7 @@ class FrameDecoder:
             *hw,
             "-noautorotate",
             *(["-ss", f"{self.start:.3f}"] if self.start else []),
+            *(["-discard", "nokey"] if self.keyframes else []),
             "-i",
             str(self.path),
             "-vf",

@@ -3,6 +3,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from videobrowser.db import ScanDB
@@ -861,3 +862,83 @@ def test_add_angles_puts_the_front_cameras_view_after_a_rear_only_moment(monkeyp
     # Not when the front camera does not cover the seconds.
     (m,) = shorts.add_angles([moment(lo=595.0, hi=603.0)], day)
     assert len(m.segments) == 1
+
+
+def test_collect_short_finished_renders_and_maps_chapters(tmp_path, monkeypatch):
+    import videobrowser.cuts as cuts
+    import videobrowser.shorts as shorts
+    from videobrowser.sync import CameraClock, ChapterRef
+
+    chapters = [ChapterRef(Path("GX010001.MP4"), 0.0, 60.0), ChapterRef(Path("GX020001.MP4"), 60.0, 60.0)]
+    day = shorts.DayData("2026-08-01", {"A": CameraClock("A", 1000.0, 120.0, chapters)}, {"A": "cockpit"}, {"A": 180}, [], [])
+    monkeypatch.setattr(shorts, "_from_source", lambda d, segment, dest: dest.write_bytes(b"clip") or dest)
+    rendered, timelines = [], []
+    monkeypatch.setattr(cuts, "render_short", lambda pieces, dest: rendered.append((pieces, dest)) or dest)
+    monkeypatch.setattr(
+        cuts, "write_fcpxml", lambda name, pieces, dest, path_map=None: timelines.append((name, pieces, dest))
+    )
+    plan = shorts.ShortPlan("action-01", "action", [_moment("action", t, 5, 1.0) for t in (10, 58)])
+    out = shorts.collect_short(plan, day, tmp_path / "action-01", finished=True)
+    pieces, dest = rendered[0]
+    assert dest == out / "action-01.mp4"
+    assert [(p.path.parent, p.start, p.duration) for p in pieces] == [(out, 0.0, 5.0), (out, 0.0, 5.0)]
+    name, originals, xml = timelines[0]
+    assert (name, xml) == ("action-01", out / "action-01.fcpxml")
+    # The second moment crosses into the next chapter file.
+    assert [(p.path.name, p.start, p.duration, p.rotation) for p in originals] == [
+        ("GX010001.MP4", 10.0, 5.0, 180),
+        ("GX010001.MP4", 58.0, 2.0, 180),
+        ("GX020001.MP4", 0.0, 3.0, 180),
+    ]
+    assert "action-01.fcpxml" in (out / "klip.txt").read_text()
+
+
+def test_drop_lookalikes_keeps_the_better_one_and_fails_open():
+    import videobrowser.shorts as shorts
+    from videobrowser.pictures import pack
+
+    rng = np.random.default_rng(0)
+    base = rng.normal(0, 1, 32)  # what every moment of the day shares
+
+    def moment(score, own, theme="action", picture=True):
+        m = Moment(theme, 100.0 * score, 100.0 * score + 6, score, [Segment("A", 100.0 * score, 100.0 * score + 6)])
+        vec = base + own
+        return m, ({"picture": pack(vec / np.linalg.norm(vec))} if picture else {})
+
+    distinct = [rng.normal(0, 1, 32) for _ in range(6)]
+    cases = [
+        moment(9, distinct[0]),
+        moment(8, distinct[0] + rng.normal(0, 0.05, 32)),  # the same picture again, scored lower
+        moment(7, distinct[1]),
+        moment(6, distinct[2]),
+        moment(5, distinct[3]),
+        moment(4, distinct[1] + rng.normal(0, 0.05, 32), theme="crash"),  # own crash: kept anyway
+        moment(3, distinct[2], picture=False),  # no picture: kept
+        moment(2, distinct[4]),
+    ]
+    moments = [m for m, _ in cases]
+    known = {id(m): (f, m.score, None) for m, f in cases}
+    left_out = []
+    kept = shorts.drop_lookalikes(moments, known, 0.9, left_out)
+    assert left_out == [moments[1]]
+    assert moments[1].why[-1].startswith("dropped: looks like action at") and "similarity" in moments[1].why[-1]
+    assert kept == [m for m in moments if m is not moments[1]]
+    # 0 = off is handled by the caller; a high threshold drops nothing.
+    assert shorts.drop_lookalikes(moments, known, 0.999, []) == moments
+    # Too few pictures in the day to centre on: nothing dropped.
+    few = moments[:3]
+    assert shorts.drop_lookalikes(few, known, 0.5, []) == few
+
+
+def test_raw_cosine_cannot_tell_a_repeat_but_the_centred_one_can():
+    from videobrowser.pictures import centred_similarity
+
+    rng = np.random.default_rng(1)
+    shared = rng.normal(0, 1, 64) * 5  # a day's footage is mostly the same picture
+    vecs = np.stack([shared + rng.normal(0, 1, 64) for _ in range(10)])
+    vecs[1] = vecs[0] + rng.normal(0, 0.1, 64)
+    unit = vecs / np.linalg.norm(vecs, axis=1, keepdims=True)
+    raw = unit @ unit.T
+    centred = centred_similarity(unit)
+    assert raw[2, 3] > 0.9  # two different moments, raw: "alike"
+    assert centred[0, 1] > 0.9 > centred[2, 3]

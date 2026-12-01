@@ -5,6 +5,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from videobrowser.cli import main
@@ -457,3 +458,95 @@ def test_moments_a_few_seconds_apart_on_one_recording_show_once(tmp_path):
         db.register(record)
     assert [(m["t_start"], len(m["also"])) for m in list_moments(db)] == [(1.0, 1), (124.0, 1), (140.0, 0)]
     db.close()
+
+
+_UTC = iter(range(1, 10_000))
+
+
+def _pm(key, day, score, vote=0, picture=None, utc=None):
+    utc = utc if utc is not None else 1000.0 * next(_UTC)  # apart unless given
+    return {"key": key, "day": day, "model_score": score, "score": None, "vote": vote, "also": [],
+            "utc_start": utc, "t_start": 0.0, "t_end": 8.0,
+            "features": {"picture": picture} if picture else {}}
+
+
+def test_draw_pairs_picks_close_scores_within_a_day_and_new_pictures():
+    import random
+
+    import numpy as np
+
+    from videobrowser.pictures import pack
+    from videobrowser.rate import draw_pairs, novelty
+
+    e = np.eye(4, dtype=np.float32)
+    moments = [
+        _pm("a", "d1", 0.50), _pm("b", "d1", 0.51), _pm("c", "d1", 0.90), _pm("d", "d1", 0.10),
+        _pm("x", "d2", 0.505),  # close to a and b, but another day
+        _pm("v", "d3", 0.2, vote=1, picture=pack(e[0])),
+        _pm("n1", "d3", 0.30, picture=pack(e[1])), _pm("n2", "d3", 0.45, picture=pack(e[2])),
+        _pm("o1", "d3", 0.36, picture=pack(e[0])), _pm("o2", "d3", 0.40, picture=pack(e[0])),
+    ]
+    assert novelty(moments)["n1"] == pytest.approx(1.0) and novelty(moments)["o1"] == pytest.approx(0.0)
+    pairs = draw_pairs(moments, rng=random.Random(0))
+    got = {frozenset((p["a"]["key"], p["b"]["key"])) for p in pairs}
+    assert frozenset("ab") in got
+    assert all(p["a"]["day"] == p["b"]["day"] for p in pairs)
+    # Two unlike-anything pictures 0.15 apart beat two familiar ones 0.04 apart.
+    first_d3 = next(p for p in sorted(pairs, key=lambda p: p["gap"] - 0.5 * p["novelty"]) if p["a"]["day"] == "d3")
+    assert {first_d3["a"]["key"], first_d3["b"]["key"]} == {"n1", "n2"}
+    # Each moment once; pairs compared before are not asked again.
+    keys = [k for p in pairs for k in (p["a"]["key"], p["b"]["key"])]
+    assert len(keys) == len(set(keys))
+    again = draw_pairs(moments, compared={frozenset("ab")}, rng=random.Random(0))
+    assert frozenset("ab") not in {frozenset((p["a"]["key"], p["b"]["key"])) for p in again}
+    # Not asked: two moments the votes already order, or the same seconds twice.
+    ordered = [_pm("u", "d", 0.5, vote=1), _pm("w", "d", 0.5, vote=-1)]
+    assert draw_pairs(ordered) == []
+    copies = [_pm("p", "d", 0.5, utc=500.0), _pm("q", "d", 0.5, utc=504.0)]
+    assert draw_pairs(copies) == []
+
+
+def test_server_pairs_and_compare(server):
+    base, keys = server
+    pairs = json.loads(_get(base + "/api/pairs")[2])
+    assert len(pairs) == 1 and {pairs[0]["a"]["key"], pairs[0]["b"]["key"]} == {keys["moment"], keys["later"]}
+    result = _post(base + "/api/compare", {"a": keys["moment"], "b": keys["later"], "result": 1})
+    assert result["ok"] and result["stats"]["pairs"] == 1
+    assert json.loads(_get(base + "/api/pairs")[2]) == []  # nothing left to ask
+    for data, code in (({"a": keys["moment"], "b": keys["later"], "result": 3}, 400),
+                       ({"a": keys["moment"], "b": "nope", "result": 1}, 404),
+                       ({"a": keys["moment"]}, 400)):
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _post(base + "/api/compare", data)
+        assert err.value.code == code
+    assert b'value="pairs"' in _get(base + "/")[2]
+
+
+def test_a_skipped_pair_is_not_asked_again_while_the_server_runs(server):
+    base, keys = server
+    pair = json.loads(_get(base + "/api/pairs")[2])[0]
+    assert _post(base + "/api/skip", {"a": pair["a"]["key"], "b": pair["b"]["key"]})["ok"]
+    assert json.loads(_get(base + "/api/pairs")[2]) == []
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _post(base + "/api/skip", {"a": "x"})
+    assert err.value.code == 400
+    db = RatingsDB.open(Path(os.environ["VIDEOBROWSER_RATINGS"]))
+    assert db.stats()["pairs"] == 0  # a skip is not an answer
+    db.close()
+
+
+def test_novelty_compares_only_vectors_of_one_picture_model():
+    from videobrowser.pictures import pack
+    from videobrowser.rate import novelty
+
+    e4, e8 = np.eye(4), np.eye(8)
+    moments = [
+        {"key": "v1", "vote": 1, "features": {"picture": pack(e4[0])}},
+        {"key": "v2", "vote": -1, "features": {"picture": pack(e4[1])}},
+        {"key": "wide", "vote": 1, "features": {"picture": pack(e8[0]), "picture_model": "big:weights"}},
+        {"key": "same", "vote": 1, "features": {"picture": pack(e4[2]), "picture_model": "other:weights"}},
+        {"key": "c", "vote": 0, "features": {"picture": pack(e4[0])}},
+        {"key": "c_other", "vote": 0, "features": {"picture": pack(e4[0]), "picture_model": "other:weights"}},
+    ]
+    found = novelty(moments)  # used to crash stacking 4- and 8-wide vectors
+    assert found["c"] == pytest.approx(0.0) and set(found) == {"v1", "v2", "c"}

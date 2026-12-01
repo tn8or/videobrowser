@@ -68,3 +68,23 @@ def test_clip_windows_do_not_span_whole_session():
     peaks = [0.5 * (e.t_start + e.t_end) for e in events[1:]]
     covered = [any(w.t_start <= p <= w.t_end for w in windows) for p in peaks]
     assert all(covered)
+
+
+def test_events_json_comes_from_the_whole_database(tmp_path):
+    import json as _json
+
+    from videobrowser.db import ScanDB
+    from videobrowser.events import write_events_json
+
+    db = ScanDB.open(tmp_path / "scan.sqlite")
+    db.replace_events("GX1", [("GX1", "nearby_rider", 1.0, 3.0, 0.5, "7", None, '{"riders": 2}')])
+    db.replace_events("GX2", [("GX2", "kerb_close", 5.0, 6.0, 0.25, None, None, None)])
+    path = tmp_path / "events.json"
+    assert write_events_json(db, path) == 2
+    # Scanning GX2 again replaces only its rows; the file still has GX1's.
+    db.replace_events("GX2", [("GX2", "duel", 8.0, 9.0, 0.75, None, None, "{}")])
+    assert write_events_json(db, path) == 2
+    data = _json.loads(path.read_text())
+    assert [(e["recording_id"], e["type"]) for e in data["events"]] == [("GX1", "nearby_rider"), ("GX2", "duel")]
+    assert data["events"][0]["track_id"] == 7 and data["events"][0]["extra"] == {"riders": 2}
+    db.close()

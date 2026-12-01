@@ -6,19 +6,21 @@ import sys
 from pathlib import Path
 
 from videobrowser.db import ScanDB
-from videobrowser.events import events_to_json
+from videobrowser.events import write_events_json
 from videobrowser.gopro import (
     drop_duplicates,
     group_recordings,
     iter_video_paths,
     recording_day,
     sort_by_start,
+    whole_recordings,
 )
 from videobrowser.motion import DEFAULT_THRESHOLD
 from videobrowser.pipeline import ScanConfig, pick_device, scan_recording
 from videobrowser.profiles import CameraMap
 from videobrowser.riders import RiderTracker
 from videobrowser.telemetry import DEFAULT_MIN_TRACK_KMH, STOPPED_KMH
+from videobrowser.pictures import DEFAULT_DEDUP
 from videobrowser.vehicles import DEFAULT_MAX_SHARE
 
 
@@ -85,6 +87,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="On cuda: run the detector as a TensorRT FP16 engine (built once next to the model)",
     )
     scan.add_argument("--force", action="store_true", help="Reprocess recordings already in the SQLite log")
+    scan.add_argument(
+        "--no-pictures",
+        action="store_true",
+        help="Don't embed one frame a second for the learned score (needs the pictures extra)",
+    )
+    scan.add_argument("--picture-model", default=None, help="open_clip MODEL:WEIGHTS for pictures")
+    scan.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="Only files whose path contains TEXT (repeatable), e.g. to rescan some files under the same input folder",
+    )
     scan.add_argument("--previews", type=int, default=8, help="Annotated preview JPEGs per recording")
     scan.add_argument(
         "--lean-gate",
@@ -252,6 +267,66 @@ def build_parser() -> argparse.ArgumentParser:
         "combine with --set to start over",
     )
 
+    search_p = sub.add_parser(
+        "search", help="Find footage by describing it, e.g. \"two motorcycles side by side in a corner\""
+    )
+    search_p.add_argument("text", help="What the picture shows, in plain English")
+    search_p.add_argument("-o", "--out", type=Path, required=True, help="Scan output directory")
+    search_p.add_argument("--top", type=int, default=20, help="How many hits (default 20)")
+    search_p.add_argument("--date", action="append", default=[], metavar="YYYY-MM-DD", help="Only this day (repeatable)")
+    search_p.add_argument("--device", default="auto", help="auto | cuda | mps | cpu")
+
+    profiles_p = sub.add_parser(
+        "profiles", help="List recordings whose camera profile does not fit what their pictures show"
+    )
+    profiles_p.add_argument("-o", "--out", type=Path, required=True, help="Scan output directory")
+    profiles_p.add_argument(
+        "--write-map", type=Path, default=None, metavar="FILE",
+        help="Write a camera map with the profiles the pictures suggest, for scan --map FILE --force",
+    )
+    profiles_p.add_argument(
+        "--set", action="append", default=[], metavar="RECORDING=PROFILE",
+        help="Add a map entry by hand, e.g. trackday_GX-1434=cockpit@0 (repeatable)",
+    )
+
+    proxies_p = sub.add_parser(
+        "proxies", help="Make small local copies of the footage that scan and pictures read instead"
+    )
+    proxies_p.add_argument("-o", "--out", type=Path, required=True, help="Scan output directory")
+    proxies_p.add_argument("--date", action="append", default=[], metavar="YYYY-MM-DD", help="Only this day (repeatable)")
+    proxies_p.add_argument("--jobs", type=int, default=2, help="Files made at once (default 2)")
+
+    cleanup_p = sub.add_parser(
+        "cleanup", help="List rows in scan.sqlite left over from earlier scans (overlays, old unknown copies)"
+    )
+    cleanup_p.add_argument("-o", "--out", type=Path, required=True, help="Scan output directory")
+    cleanup_p.add_argument("--dry-run", action="store_true", help="Only list them (the only mode for now)")
+
+    copies_p = sub.add_parser(
+        "copies",
+        help="Find recordings that are copies of another (same footage in another folder) from the pictures",
+    )
+    copies_p.add_argument("-o", "--out", type=Path, required=True, help="Scan output directory")
+    copies_p.add_argument(
+        "--dry-run", action="store_true", help="Only list them; store nothing and pass no votes on"
+    )
+
+    pictures_p = sub.add_parser(
+        "pictures",
+        help="Embed one frame a second of already scanned recordings (what the picture looks like), "
+        "for the learned score; new scans do this themselves",
+    )
+    pictures_p.add_argument("-o", "--out", type=Path, required=True, help="Scan output directory")
+    pictures_p.add_argument("--date", action="append", default=[], metavar="YYYY-MM-DD", help="Only this day (repeatable)")
+    pictures_p.add_argument("--device", default="auto", help="auto | cuda | mps | cpu")
+    pictures_p.add_argument("--picture-model", default=None, help="open_clip MODEL:WEIGHTS (default ViT-B-16:datacomp_xl_s13b_b90k)")
+    pictures_p.add_argument("--force", action="store_true", help="Embed again recordings that already have pictures")
+    pictures_p.add_argument(
+        "--no-ratings",
+        action="store_true",
+        help="Don't give the rated moments without a picture theirs (ratings database)",
+    )
+
     shorts = sub.add_parser(
         "shorts",
         help="Build per-day vertical shorts (mixed action + themes) from a finished scan",
@@ -298,6 +373,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Share of the left-out moments kept anyway, so the model sees its low picks too (default 0.1)",
     )
     shorts.add_argument(
+        "--no-picture-tags",
+        action="store_true",
+        help="Don't leave out moments the picture says are the paddock, or move ones it says have the wrong theme",
+    )
+    shorts.add_argument(
+        "--dedup",
+        type=float,
+        default=DEFAULT_DEDUP,
+        metavar="SIM",
+        help=(
+            "Leave out a moment whose picture looks like a better one of the same day this much or more "
+            f"(similarity of the day-centred picture vectors, -1..1; default {DEFAULT_DEDUP}, 0 keeps them)"
+        ),
+    )
+    shorts.add_argument(
         "--no-extra-angle",
         action="store_true",
         help="Don't add a front camera's view of the same seconds to moments only a rear camera saw",
@@ -317,6 +407,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Clips cut from the GoPro files at once (default: CPU threads / 4, at most 4)",
+    )
+    shorts.add_argument(
+        "--render",
+        action="store_true",
+        help="Also write each short as one finished 9:16 .mp4 and a Final Cut timeline (.fcpxml)",
+    )
+    shorts.add_argument(
+        "--fcp-path-map",
+        action="append",
+        default=[],
+        metavar="FROM=TO",
+        help=r"Rewrite a path prefix in the .fcpxml, e.g. '\\nas\share=/Volumes/share' (repeatable)",
     )
     shorts.add_argument(
         "--sessions-dir",
@@ -396,6 +498,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def shorts_cmd(args: argparse.Namespace) -> int:
     from videobrowser.exports import default_jobs
+    from videobrowser.cuts import parse_path_map
     from videobrowser.shorts import build_shorts
 
     out = args.out.expanduser().resolve()
@@ -421,6 +524,10 @@ def shorts_cmd(args: argparse.Namespace) -> int:
         explore=args.explore,
         corners=not args.no_corners,
         extra_angle=not args.no_extra_angle,
+        finished=args.render,
+        path_map=parse_path_map(args.fcp_path_map),
+        picture_tags=not args.no_picture_tags,
+        dedup=args.dedup,
     )
     return 0
 
@@ -473,6 +580,250 @@ def facing_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+def search_cmd(args: argparse.Namespace) -> int:
+    from videobrowser.pictures import DEFAULT_MODEL, load_model, model_in_use
+    from videobrowser.ratings import RatingsDB
+    from videobrowser.search import search
+
+    out = args.out.expanduser().resolve()
+    if not (out / "scan.sqlite").exists():
+        print(f"no scan.sqlite in {out}", file=sys.stderr)
+        return 1
+    db = ScanDB.open(out / "scan.sqlite")
+    ratings = RatingsDB.open()
+    try:
+        spec = model_in_use(db.picture_models())
+        if spec is None:
+            print("no pictures yet: run videobrowser pictures -o " + str(out), file=sys.stderr)
+            return 1
+        model = load_model(spec or DEFAULT_MODEL, pick_device(args.device))
+        if model is None:
+            return 1
+        text = model.encode_text([args.text])[0]
+        hits = search(db, ratings, text, spec, top=args.top, dates=args.date or None)
+    finally:
+        db.close()
+        ratings.close()
+    print(f'search: "{args.text}", {len(hits)} hit(s), best first')
+    for i, h in enumerate(hits, 1):
+        m = h.moment
+        where = ""
+        if m:
+            vote = {1: ", voted up", -1: ", voted down"}.get(m["vote"], "")
+            where = f"  [{m['theme']} moment {m['t_start']:.0f}-{m['t_end']:.0f} s{vote}]"
+        print(f"{i:3d}. {h.score:.3f}  {h.date_label}  {h.recording_id} @ {h.t:.0f} s{where}")
+    return 0
+
+
+def profiles_cmd(args: argparse.Namespace) -> int:
+    from videobrowser.profile_check import COCKPIT_FROM, camera_map, check
+
+    out = args.out.expanduser().resolve()
+    if not (out / "scan.sqlite").exists():
+        print(f"no scan.sqlite in {out}", file=sys.stderr)
+        return 1
+    db = ScanDB.open(out / "scan.sqlite")
+    try:
+        mismatches, rows = check(db)
+    finally:
+        db.close()
+    print(f"profiles: {len(rows)} recording(s) judged from their pictures, {len(mismatches)} clearly wrong")
+    for m in mismatches:
+        print(f"  {m.date_label}  {m.recording_id}: {m.why} -> {m.suggest}")
+    near = [r for r in rows if r["profile"] != "cockpit" and 0.3 <= r["cockpit"] < COCKPIT_FROM]
+    if near:
+        print(f"worth a look (dash in view {0.3:.0%}-{COCKPIT_FROM:.0%} on track, not called cockpit):")
+        for r in sorted(near, key=lambda r: -r["cockpit"]):
+            print(f"  {r['date_label']}  {r['recording_id']} ({r['profile']}, {r['cockpit']:.0%})")
+    extra = {}
+    for item in args.set:
+        rid, sep, prof = item.partition("=")
+        if not sep:
+            print(f"--set wants RECORDING=PROFILE, got {item!r}", file=sys.stderr)
+            return 1
+        extra[rid] = prof
+    if args.write_map:
+        data = camera_map(mismatches, extra)
+        args.write_map.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        ids = sorted(data["recordings"])
+        print(f"wrote {args.write_map} ({len(ids)} recording(s)); scan them again with:")
+        print(f"  videobrowser scan INPUTS -o {out} --map {args.write_map} --force --only <file name> ...")
+    return 0
+
+
+def proxies_cmd(args: argparse.Namespace) -> int:
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from videobrowser import proxies
+    from videobrowser.exports import recording_from_meta
+    from videobrowser.probe import ProbeError
+
+    out = args.out.expanduser().resolve()
+    if not (out / "scan.sqlite").exists():
+        print(f"no scan.sqlite in {out}", file=sys.stderr)
+        return 1
+    folder = out / proxies.FOLDER
+    db = ScanDB.open(out / "scan.sqlite")
+    try:
+        copied = db.copies()
+        metas = [
+            m for m in db.recording_metas()
+            if m["recording_id"] not in copied and (not args.date or m["date_label"] in args.date)
+        ]
+    finally:
+        db.close()
+    todo = []
+    for meta in metas:
+        try:
+            recording = recording_from_meta(meta)
+        except (ProbeError, OSError) as exc:
+            print(f"proxies: {meta['recording_id']}: source unavailable ({exc}); skipped")
+            continue
+        for chapter in recording.chapters:
+            if getattr(chapter.info, "has_alpha", False):
+                continue  # an overlay, not footage
+            todo.append((meta["recording_id"], chapter))
+    have = sum(1 for _, ch in todo if (folder / proxies.name_for(ch.path)).is_file())
+    minutes = sum(ch.duration for _, ch in todo) / 60
+    print(f"proxies: {len(todo)} file(s), {minutes:.0f} min of footage, {have} already made, in {folder}")
+    done = [have]
+    start = time.time()
+
+    def one(item):
+        rid, chapter = item
+        if (folder / proxies.name_for(chapter.path)).is_file():
+            return
+        made = proxies.make(chapter.path, chapter.info, folder)
+        done[0] += 1
+        size = made.stat().st_size / 1e6 if made else 0.0
+        state = f"{size:.0f} MB" if made else "failed"
+        print(f"[{done[0]} of {len(todo)}] {rid} {chapter.path.name}: {state} ({time.time() - start:.0f} s so far)", flush=True)
+
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        list(pool.map(one, todo))
+    total = sum(p.stat().st_size for p in folder.glob("*.mp4")) / 1e9 if folder.is_dir() else 0.0
+    print(f"proxies: done, {total:.1f} GB in {folder}; scan and pictures read them from now on")
+    return 0
+
+
+def cleanup_cmd(args: argparse.Namespace) -> int:
+    from videobrowser.cleanup import find_stale
+
+    out = args.out.expanduser().resolve()
+    if not (out / "scan.sqlite").exists():
+        print(f"no scan.sqlite in {out}", file=sys.stderr)
+        return 1
+    db = ScanDB.open(out / "scan.sqlite")
+    try:
+        stale = find_stale(db)
+    finally:
+        db.close()
+    for kind in ("overlay", "old unknown"):
+        group = [s for s in stale if s.kind == kind]
+        total: dict[str, int] = {}
+        for s in group:
+            for table, n in s.rows.items():
+                total[table] = total.get(table, 0) + n
+        print(f"{kind}: {len(group)} recording(s); rows " + ", ".join(f"{t} {n}" for t, n in sorted(total.items())))
+        for s in group:
+            print(f"  {s.date_label}  {s.recording_id}: {s.why}")
+    print("nothing deleted" + ("" if args.dry_run else " (deleting is not offered yet; --dry-run lists the same)"))
+    return 0
+
+
+def copies_cmd(args: argparse.Namespace) -> int:
+    from videobrowser.copies import copy_folders, find_copies
+    from videobrowser.ratings import RatingsDB
+
+    out = args.out.expanduser().resolve()
+    if not (out / "scan.sqlite").exists():
+        print(f"no scan.sqlite in {out}", file=sys.stderr)
+        return 1
+    db = ScanDB.open(out / "scan.sqlite")
+    try:
+        found = find_copies(db)
+        metas = {m["recording_id"]: m for m in db.recording_metas()}
+        minutes = sum(float(metas[c.recording]["duration"]) for c in found) / 60
+        print(f"copies: {len(found)} recording(s), {minutes:.0f} min, hold another recording's footage")
+        for c in sorted(found, key=lambda c: (metas[c.recording]["date_label"], c.recording)):
+            print(
+                f"  {metas[c.recording]['date_label']}  {c.recording}  =  {c.canonical}"
+                f"  ({c.offset:+.1f} s, {c.share:.0%} of samples)"
+            )
+        folders = copy_folders(db, found)
+        if folders:
+            print("folders with copies (copies / recordings; nothing is deleted):")
+            for folder, n, k in folders:
+                print(f"  {k}/{n}  {folder}" + ("  <- nothing but copies" if k == n else ""))
+        if args.dry_run:
+            print("dry run: nothing stored")
+            return 0
+        db.save_copies(found)
+    finally:
+        db.close()
+    copied = {c.recording: (c.canonical, c.offset) for c in found}
+    ratings = RatingsDB.open()
+    try:
+        ratings.set_copies(copied)
+        n = ratings.pass_votes_to_originals(copied)
+    finally:
+        ratings.close()
+    print(f"stored: scan and shorts now leave the copies out; {n} vote(s) passed on to the originals")
+    return 0
+
+
+def pictures_cmd(args: argparse.Namespace) -> int:
+    from videobrowser.exports import recording_from_meta
+    from videobrowser.pictures import DEFAULT_MODEL, embed_recording, load_model
+    from videobrowser.pipeline import pick_device
+    from videobrowser.probe import ProbeError
+
+    out = args.out.expanduser().resolve()
+    if not (out / "scan.sqlite").exists():
+        print(f"no scan.sqlite in {out}", file=sys.stderr)
+        return 1
+    spec = args.picture_model or DEFAULT_MODEL
+    device = pick_device(args.device)
+    from videobrowser import proxies
+
+    proxies.use(out / proxies.FOLDER)
+    db = ScanDB.open(out / "scan.sqlite")
+    try:
+        metas = [m for m in db.recording_metas() if not args.date or m["date_label"] in args.date]
+        todo = [m for m in metas if args.force or not db.pictures_done(m["recording_id"], spec)]
+        print(f"pictures: {len(todo)} of {len(metas)} recording(s) to embed with {spec} on {device}")
+        model = load_model(spec, device) if todo else None
+        if todo and model is None:
+            return 1
+        for i, meta in enumerate(todo, 1):
+            rid = meta["recording_id"]
+            at = f"[file {i} of {len(todo)}]"
+            try:
+                recording = recording_from_meta(meta)
+            except (ProbeError, OSError) as exc:
+                print(f"{at} {rid}: source unavailable ({exc}); skipped")
+                continue
+            rows = embed_recording(recording, int(meta["rotation"]), model)
+            db.save_pictures(rid, spec, rows)
+            print(f"{at} {rid}: {len(rows)} frame(s)")
+        if not args.no_ratings:
+            from videobrowser.pictures import fill_ratings
+            from videobrowser.ratings import RatingsDB
+
+            ratings = RatingsDB.open()
+            try:
+                n = fill_ratings(db, ratings)
+            finally:
+                ratings.close()
+            if n:
+                print(f"ratings: {n} moment(s) without a picture got theirs")
+    finally:
+        db.close()
+    print("next: videobrowser shorts -o " + str(out) + " (fills the moments' picture features), then train")
+    return 0
+
+
 def exports_cmd(args: argparse.Namespace) -> int:
     from videobrowser import racebox_stage
     from videobrowser.exports import default_jobs, export_horizontals, export_verticals
@@ -514,6 +865,13 @@ def scan_cmd(args: argparse.Namespace) -> int:
     )
     if args.exclude:
         print("exclude: " + ", ".join(args.exclude))
+    if args.only:
+        needles = [t.lower() for t in args.only]
+        chosen = [p for p in paths if any(t in str(p).lower() for t in needles)]
+        # A recording's other chapters come along: a scan replaces all of
+        # its rows, so one chapter alone would lose the rest.
+        paths = whole_recordings(chosen, paths)
+        print("only: " + ", ".join(args.only))
     if not paths:
         print("no video files found", file=sys.stderr)
         return 1
@@ -534,6 +892,9 @@ def scan_cmd(args: argparse.Namespace) -> int:
         f"over {len(days)} day(s), oldest first"
     )
     out.mkdir(parents=True, exist_ok=True)
+    from videobrowser import proxies
+
+    proxies.use(out / proxies.FOLDER)
     db = ScanDB.open(out / "scan.sqlite")
     device = pick_device(args.device)
     tracker = RiderTracker(
@@ -542,6 +903,14 @@ def scan_cmd(args: argparse.Namespace) -> int:
     if args.tensorrt and device == "cuda":
         tracker.load()
     print(f"detector: {args.model} on {device}{' (TensorRT)' if getattr(tracker, 'engine', False) else ''}")
+
+    pictures = None
+    if not args.no_pictures:
+        from videobrowser.pictures import DEFAULT_MODEL, load_model
+
+        pictures = load_model(args.picture_model or DEFAULT_MODEL, device)
+        if pictures is not None:
+            print(f"pictures: {pictures.spec} on {device}")
 
     config = ScanConfig(
         out_dir=out,
@@ -579,16 +948,25 @@ def scan_cmd(args: argparse.Namespace) -> int:
 
     config.racebox_track = load_track(sessions_dir)
 
+    copied = db.copies()
+    if copied:
+        kept = [r for r in recordings if r.recording_id not in copied]
+        for r in recordings:
+            if r.recording_id in copied:
+                print(f"skip {r.recording_id}: a copy of {copied[r.recording_id][0]} (videobrowser copies)")
+        recordings = kept
     all_events = []
     try:
         for i, recording in enumerate(recordings, 1):
             position = f"[file {i} of {len(recordings)}] "
-            all_events.extend(scan_recording(recording, config, db, tracker, position))
+            all_events.extend(scan_recording(recording, config, db, tracker, position, pictures))
+        # From the database: a scan of some recordings (--date, --only) must
+        # not leave events.json with only theirs.
+        total = write_events_json(db, out / "events.json")
     finally:
         db.close()
 
-    (out / "events.json").write_text(json.dumps(events_to_json(all_events, clips=[]), indent=2))
-    print(f"wrote {out / 'events.json'}  ({len(all_events)} events)")
+    print(f"wrote {out / 'events.json'}  ({total} events, {len(all_events)} from this run)")
     print("next: videobrowser horizontals / verticals / shorts -o " + str(out))
     return 0
 
@@ -754,6 +1132,15 @@ def train_cmd(args: argparse.Namespace) -> int:
             print("What the votes say (per standard deviation; + pulls a moment up):")
             for line in learn.explain(found[1]):
                 print("  " + line)
+            report = found[2].get("tags")
+            if report:
+                from videobrowser.tags import MIN_AUC
+
+                print(f"Quick tags from the picture (AUC on unseen days; used from {MIN_AUC}):")
+                for tag, r in report.items():
+                    auc = "too few to tell" if r.get("auc") is None else f"AUC {r['auc']:.2f}"
+                    used = " - used" if r.get("auc") is not None and r["auc"] >= MIN_AUC else ""
+                    print(f"  {tag}: {r['positives']} tagged vs {r['negatives']} untagged, {auc}{used}")
     finally:
         db.close()
     return 0
@@ -803,6 +1190,18 @@ def main(argv: list[str] | None = None) -> int:
         return shorts_cmd(args)
     if args.cmd == "facing":
         return facing_cmd(args)
+    if args.cmd == "search":
+        return search_cmd(args)
+    if args.cmd == "profiles":
+        return profiles_cmd(args)
+    if args.cmd == "proxies":
+        return proxies_cmd(args)
+    if args.cmd == "cleanup":
+        return cleanup_cmd(args)
+    if args.cmd == "copies":
+        return copies_cmd(args)
+    if args.cmd == "pictures":
+        return pictures_cmd(args)
     if args.cmd in ("horizontals", "verticals"):
         return exports_cmd(args)
     if args.cmd == "racebox-login":
