@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from videobrowser.db import ScanDB
-from videobrowser.events import events_to_json
+from videobrowser.events import write_events_json
 from videobrowser.gopro import (
     drop_duplicates,
     group_recordings,
@@ -960,11 +960,13 @@ def scan_cmd(args: argparse.Namespace) -> int:
         for i, recording in enumerate(recordings, 1):
             position = f"[file {i} of {len(recordings)}] "
             all_events.extend(scan_recording(recording, config, db, tracker, position, pictures))
+        # From the database: a scan of some recordings (--date, --only) must
+        # not leave events.json with only theirs.
+        total = write_events_json(db, out / "events.json")
     finally:
         db.close()
 
-    (out / "events.json").write_text(json.dumps(events_to_json(all_events, clips=[]), indent=2))
-    print(f"wrote {out / 'events.json'}  ({len(all_events)} events)")
+    print(f"wrote {out / 'events.json'}  ({total} events, {len(all_events)} from this run)")
     print("next: videobrowser horizontals / verticals / shorts -o " + str(out))
     return 0
 
