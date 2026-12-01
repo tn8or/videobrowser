@@ -63,7 +63,7 @@ DEFAULT_TAGS = (
 )
 # Which files show a moment, best first: a short's pieces show every camera.
 KIND_ORDER = ("short", "vertical", "horizontal")
-ORDERS = ("rounds", "time", "score", "uncertain")
+ORDERS = ("rounds", "time", "score", "uncertain", "tags")
 # A round of A-vs-B pairs, then the score is re-weighed.
 PAIR_ROUND = 10
 # Pairs drawn per moment's neighbours in its day's score order.
@@ -650,13 +650,20 @@ class _Handler(BaseHTTPRequestHandler):
                         db,
                         day=q.get("day") or None,
                         theme=q.get("theme") or None,
-                        unrated=order == "rounds" or q.get("unrated") == "1",
-                        order="time" if order == "rounds" else order,
+                        unrated=order in ("rounds", "tags") or q.get("unrated") == "1",
+                        order="time" if order in ("rounds", "tags") else order,
                         under=self.under,
                     )
-                    self._send_json(
-                        draw_round(found, votes=day_votes(everything)) if order == "rounds" else found
-                    )
+                    if order == "tags":
+                        from videobrowser.learn import training_rows
+                        from videobrowser.tags import tag_round
+
+                        feats, _y, _w, _days, tags = training_rows(db)
+                        self._send_json(tag_round(found, feats, tags))
+                    else:
+                        self._send_json(
+                            draw_round(found, votes=day_votes(everything)) if order == "rounds" else found
+                        )
                 finally:
                     db.close()
             elif m := re.fullmatch(r"/file/([0-9a-f]{1,64})/(\d+)", url.path):
@@ -903,6 +910,7 @@ body.pairs #votebtns,body.pairs #navbtns,body.pairs #tags{display:none}
     <option value="time">Time order</option>
     <option value="score">Best score first</option>
     <option value="uncertain">Most uncertain first</option>
+    <option value="tags">Tag rounds: 15 the tag models are least sure of (great, bad picture, ...)</option>
     <option value="pairs">A vs B: which is better (pairs the model is least sure of)</option>
   </select>
   <label><input type="checkbox" id="unrated" checked> Unrated only</label>
@@ -942,7 +950,7 @@ body.pairs #votebtns,body.pairs #navbtns,body.pairs #tags{display:none}
 <script>
 const $ = id => document.getElementById(id);
 let list = [], i = 0, tags = [], sessionVotes = 0, round = 0;
-const rounds = () => $('order').value === 'rounds' || pairMode();
+const rounds = () => ['rounds', 'tags'].includes($('order').value) || pairMode();
 const pairMode = () => $('order').value === 'pairs';
 
 async function getJSON(url) { const r = await fetch(url); return r.json(); }
@@ -1132,6 +1140,9 @@ function show() {
     b.textContent = `${m.bucket}`; $('title').append(b, ' '); }
   if (m.day_note) { const b = document.createElement('span'); b.className = 'bucket';
     b.textContent = m.day_note; $('title').append(b, ' '); }
+  if (m.ask) { const b = document.createElement('span'); b.className = 'bucket';
+    b.title = 'The picture model for this tag is least sure here: tag it (1-9) if it is, vote either way';
+    b.textContent = `${m.ask}? ${(m.ask_p * 100).toFixed(0)}%`; $('title').append(b, ' '); }
   if (m.explore) { const b = document.createElement('span'); b.className = 'bucket';
     b.title = 'Kept although the learned score rates it low, so it can learn from your vote';
     b.textContent = 'explore'; $('title').append(b, ' '); }

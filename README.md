@@ -589,6 +589,15 @@ exists, the hand-tuned score draws the rounds). The order menu also offers
 time order, best score first and most uncertain first. `--host 0.0.0.0`
 opens it to other devices on the network (a phone on the same Wi-Fi).
 
+**Tag rounds.** "Tag rounds" in the order menu asks about the quick tags the
+picture cannot tell yet (`tags.py`): for each tag with 3 or more tagged
+moments a provisional picture model is fitted, and the round shows the 15
+unrated moments those models are least sure of (probability nearest 50%),
+the tags with the fewest examples first and taking turns. Each shows the tag
+it asks about, e.g. "great? 48%": tag it if it is, and vote either way. On
+the first votes that means "great" (24 tags) and "bad picture" (6), which
+the picture models cannot use yet.
+
 **A vs B.** The order menu's "A vs B" shows two moments of one day side by
 side: `←` the left one is better, `→` the right one, `↓` or `=` as good,
 space skips. An up/down vote says nothing about which of two good moments

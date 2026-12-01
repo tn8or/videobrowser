@@ -96,3 +96,24 @@ def test_tags_use_one_picture_model_even_at_the_same_length():
     assert tagset.predict(other[0]) == {} and tagset.predict(feats[0])  # no key: the default model
     again = tags.TagSet.from_json(tagset.to_json())
     assert again.picture_model == DEFAULT_MODEL and again.predict(other[0]) == {}
+
+
+def test_tag_round_asks_where_each_tag_is_least_sure_rarest_tag_first():
+    rng = np.random.default_rng(5)
+    great_dir, bad_dir = np.eye(16)[0], np.eye(16)[1]
+
+    def vec(*parts):
+        v = rng.normal(0, 0.3, 16) + sum(parts)
+        return pack(v / np.linalg.norm(v))
+
+    feats = [{"picture": vec(great_dir)} for _ in range(4)] + [{"picture": vec(bad_dir)} for _ in range(8)]
+    feats += [{"picture": vec()} for _ in range(20)]
+    labels = [{"great"}] * 4 + [{"bad picture"}] * 8 + [set()] * 20
+    candidates = [{"key": f"c{i}", "features": {"picture": vec(great_dir * w)}} for i, w in enumerate(np.linspace(0, 1, 10))]
+    candidates.append({"key": "nopic", "features": {}})
+    picked = tags.tag_round(candidates, feats, labels, size=4)
+    assert len(picked) == 4 and len({m["key"] for m in picked}) == 4
+    assert picked[0]["ask"] == "great"  # 4 examples: asked first, then the tags take turns
+    assert {m["ask"] for m in picked} == {"great", "bad picture"}
+    assert all(0.0 <= m["ask_p"] <= 1.0 for m in picked) and "nopic" not in {m["key"] for m in picked}
+    assert tags.tag_round(candidates, feats[:2], labels[:2]) == []  # too few to ask about any tag

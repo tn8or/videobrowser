@@ -227,3 +227,55 @@ def build(
             if model is not None:
                 held[i][feature_name(tag)] = float(model.predict(v)[0])
     return result, held
+
+
+# --- rating rounds where a tag is least sure (``rate``, order "tags") -----
+
+# A tag is asked about from this many tagged moments (a provisional model,
+# not held to MIN_AUC: it only chooses what to show).
+ASK_FROM = 3
+ROUND = 15
+
+
+def tag_round(candidates: list[dict], feats: list[dict], tags: list[set], size: int = ROUND) -> list[dict]:
+    """A rating round for the quick tags: the unrated *candidates*
+    (``rate.list_moments``) each tag's picture model is least sure of
+    (probability nearest 0.5), the tags with the fewest examples first and
+    taking turns. *feats* / *tags*: the voted moments' snapshots and quick
+    tags (``learn.training_rows``). Each pick says which tag it asks about
+    (``ask``, ``ask_p``)."""
+    from videobrowser.pictures import model_in_use
+
+    pic_model = model_in_use({str(i): picture_model(f) for i, f in enumerate(feats) if f.get("picture")})
+    pool = [(m, _vec(m.get("features") or {}, pic_model)) for m in candidates]
+    pool = [(m, v) for m, v in pool if v is not None]
+    if not pool:
+        return []
+    queues = []
+    for tag in TAGS:
+        idx, y = _labelled(feats, tags, tag, pic_model)
+        pos = int(y.sum()) if len(y) else 0
+        if pos < ASK_FROM or len(y) - pos < ASK_FROM:
+            continue
+        vecs = [_vec(feats[i], pic_model) for i in idx]
+        size_ = max({v.shape[0] for v in vecs}, key=[v.shape[0] for v in vecs].count)
+        keep = [j for j, v in enumerate(vecs) if v.shape[0] == size_]
+        model = fit_tag(np.stack([vecs[j] for j in keep]), y[keep])
+        usable = [(m, v) for m, v in pool if v.shape[0] == size_]
+        if not usable:
+            continue
+        p = model.predict(np.stack([v for _, v in usable]))
+        order = np.argsort(np.abs(p - 0.5))
+        queues.append((pos, tag, [(usable[i][0], float(p[i])) for i in order]))
+    queues.sort(key=lambda q: q[0])
+    out: list[dict] = []
+    seen: set[str] = set()
+    while len(out) < size and any(q[2] for q in queues):
+        for _, tag, queue in queues:
+            while queue and queue[0][0]["key"] in seen:
+                queue.pop(0)
+            if queue and len(out) < size:
+                m, p = queue.pop(0)
+                seen.add(m["key"])
+                out.append({**m, "ask": tag, "ask_p": round(p, 3)})
+    return out
