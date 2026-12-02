@@ -261,12 +261,10 @@ def test_corner_pairs_for_one_recording_skip_clip_windows_and_other_recordings(m
     assert _corner_pairs(None, meta, [], 40.0) == []
 
 
-def test_a_copy_has_no_clock_on_its_day_and_is_skipped():
-    from types import SimpleNamespace
-
+def test_a_copy_is_skipped_whatever_the_speed_checks():
     from videobrowser.exports import _a_copy
 
-    days = {"2025-05-24": SimpleNamespace(clocks={"GX-1399": object()})}
-    assert _a_copy(days, {"date_label": "2025-05-24", "recording_id": "trimmedGX011399"})
-    assert not _a_copy(days, {"date_label": "2025-05-24", "recording_id": "GX-1399"})
-    assert not _a_copy(None, {"date_label": "2025-05-24", "recording_id": "x"})
+    copied = {"trimmedGX011399": ("GX-1399", 0.0)}
+    assert _a_copy(copied, {"date_label": "2025-05-24", "recording_id": "trimmedGX011399"})
+    assert not _a_copy(copied, {"date_label": "2025-05-24", "recording_id": "GX-1399"})
+    assert not _a_copy({}, {"date_label": "2025-05-24", "recording_id": "x"})

@@ -183,6 +183,18 @@ def _mask_edges(profile_name: str) -> tuple[float | None, float | None, float | 
     return min(tops, default=None), max(lefts, default=None), min(rights, default=None)
 
 
+def _half_masks(profile_name: str) -> list:
+    """The profile's ego masks that cover half the frame or more (the side
+    cameras' own bike): a box is the own bike when its centre lies in one,
+    so a rider crossing into it is not dropped for touching it."""
+    from videobrowser.profiles import PROFILES
+
+    profile = PROFILES.get(profile_name)
+    if profile is None:
+        return []
+    return [r for r in profile.ego_masks if r.w >= 0.5 and r.h >= 0.5]
+
+
 def split_jumps(tracks: dict[int, list[TrackPoint]]) -> dict[int, list[TrackPoint]]:
     """Each track cut where it leaps across the frame (``JUMP``)."""
     out: dict[int, list[TrackPoint]] = {}
@@ -211,13 +223,16 @@ def off_mask(tracks: dict[int, list[TrackPoint]], profile_name: str) -> dict[int
     side masks as people, and the crop swung to them. A rider passing at
     the frame's side is followed once clear of it."""
     top, left, right = _mask_edges(profile_name)
-    if top is None and left is None and right is None:
+    halves = _half_masks(profile_name)
+    if top is None and left is None and right is None and not halves:
         return tracks
 
     def ours(p: TrackPoint) -> bool:
-        x1, _y1, x2, y2 = _norm(p)
+        x1, y1, x2, y2 = _norm(p)
+        cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
         return (
-            (top is not None and y2 >= top - MASK_TOUCH)
+            any(r.x <= cx <= r.x + r.w and r.y <= cy <= r.y + r.h for r in halves)
+            or (top is not None and y2 >= top - MASK_TOUCH)
             or (left is not None and x1 <= left + MASK_TOUCH)
             or (right is not None and x2 >= right - MASK_TOUCH)
         )

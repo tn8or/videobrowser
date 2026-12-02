@@ -183,13 +183,11 @@ def _track_days(
     return days
 
 
-def _a_copy(days, meta) -> bool:
+def _a_copy(copied, meta) -> bool:
     """Whether the shorts leave this recording out as a copy of another
-    (``shorts.load_days``): it has no clock on its day."""
-    if days is None:
-        return False
-    day = days.get(meta["date_label"])
-    return day is not None and meta["recording_id"] not in day.clocks
+    (``shorts.load_days``, ``videobrowser copies``), whatever the speed
+    checks are set to."""
+    return meta["recording_id"] in copied
 
 
 def _on_track(
@@ -383,6 +381,7 @@ def export_horizontals(
     db = ScanDB.open(out_dir / "scan.sqlite")
     try:
         days = _track_days(db, out_dir, dates, sessions_dir, min_speed, max_vehicle_share)
+        copied = db.copies()
         metas = list(_days(db, dates))
         verdicts = _score_verdicts(
             db, days, metas, "horizontal", min_speed, max_vehicle_share, min_score, top, explore
@@ -398,7 +397,7 @@ def export_horizontals(
             except (ProbeError, OSError) as exc:
                 print(f"{at} {rid}: source unavailable ({exc}); skipped")
                 continue
-            if _a_copy(days, meta):
+            if _a_copy(copied, meta):
                 print(f"{at} {rid}: a copy of another recording (videobrowser copies); skipped")
                 continue
             pairs = _on_track(db, days, meta, pairs, "clip_path", min_speed, max_vehicle_share)
@@ -484,6 +483,7 @@ def export_verticals(
     db = ScanDB.open(out_dir / "scan.sqlite")
     try:
         days = _track_days(db, out_dir, dates, sessions_dir, min_speed, max_vehicle_share)
+        copied = db.copies()
         riding = db.riding()
         metas = list(_days(db, dates))
         verdicts = _score_verdicts(
@@ -500,7 +500,7 @@ def export_verticals(
             except (ProbeError, OSError) as exc:
                 print(f"{at} {rid}: source unavailable ({exc}); skipped")
                 continue
-            if _a_copy(days, meta):
+            if _a_copy(copied, meta):
                 print(f"{at} {rid}: a copy of another recording (videobrowser copies); skipped")
                 continue
             pairs = _on_track(db, days, meta, pairs, "vertical_path", min_speed, max_vehicle_share)

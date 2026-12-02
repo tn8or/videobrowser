@@ -58,6 +58,17 @@ def test_boxes_running_into_the_cockpit_masks_are_the_own_bike():
     assert off_mask({1: [screen]}, "") == {1: [screen]}  # no profile, no masks
 
 
+def test_boxes_centred_in_a_side_cameras_own_half_are_the_own_bike():
+    from videobrowser.redetect import off_mask
+
+    own = _p(1.0, 0.75, 1)  # centred in the side camera's own half (x >= 0.48)
+    crossing = TrackPoint(1.0, 0.3 * 960, 200, 0.55 * 960, 400, 0.5, 3, 2, 960, 540)  # centre 0.425
+    rider = _p(1.0, 0.25, 3)
+    assert sorted(off_mask({1: [own], 2: [crossing], 3: [rider]}, "side")) == [2, 3]
+    left_own = _p(1.0, 0.2, 1)
+    assert list(off_mask({1: [left_own], 3: [_p(1.0, 0.8, 3)]}, "side_left")) == [3]
+
+
 def test_a_track_that_leaps_across_the_frame_is_split():
     from videobrowser.redetect import SPLIT_IDS, split_jumps
 
