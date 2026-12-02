@@ -113,13 +113,13 @@ class RiderTracker:
         if predictor is not None:
             predictor.trackers = []
 
-    def detect(self, image) -> list[TrackPoint]:
+    def detect(self, image, imgsz: int | None = None) -> list[TrackPoint]:
         self.load()
         results = self._model.predict(
             image,
             conf=self.conf,
             classes=list(self.classes),
-            imgsz=self.imgsz,
+            imgsz=imgsz or self.imgsz,
             device=self._ultralytics_device(),
             **self._precision(),
             verbose=False,

@@ -552,14 +552,18 @@ def export_verticals(
                 turns=turns,
                 looks=looks,
                 factory_for=factory_for,
+                profile=meta["profile"],
             ):
                 _, window = item
+                from videobrowser.redetect import window_tracks
+
+                follow = window_tracks(recording, window, rotation, profile, tracks)
                 return export_vertical(
                     recording,
                     window,
                     vdir / _clip_name(window),
                     rotation,
-                    focus_samples(window, tracks, turns, looks),
+                    focus_samples(window, follow, turns, looks),
                     overlay_factory=factory_for(window) if factory_for else None,
                 )
 

@@ -1727,8 +1727,12 @@ def _from_source(day: DayData, segment: Segment, dest: Path) -> Path:
         if segment.t_start <= t <= end:
             point = TrackPoint(t, x1, y1, x2, y2, 1.0, 0, int(track_id), int(w), int(h))
             tracks.setdefault(point.track_id, []).append(point)
+    from videobrowser.redetect import window_tracks
+
+    rotation = day.rotations[segment.recording_id]
+    tracks = window_tracks(recording, window, rotation, day.profiles.get(segment.recording_id, ""), tracks)
     focus = focus_samples(window, tracks, turns, day.facing(segment.recording_id))
-    return export_vertical(recording, window, dest, day.rotations[segment.recording_id], focus)
+    return export_vertical(recording, window, dest, rotation, focus)
 
 
 def collect_short(
