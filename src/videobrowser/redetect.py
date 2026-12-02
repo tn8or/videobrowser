@@ -47,8 +47,25 @@ SAME_BOX = 0.04
 LINK_GAP_S = 1.0
 LINK_DX = 0.1
 BAND_IDS = 1_000_000
+# A box whose lower edge comes this close (frame heights) to the top of the
+# profile's bottom ego mask, or to the band's lower edge, is cut off there:
+# the own bike's screen and dash seen above the mask, not a rider ahead.
+MASK_TOUCH = 0.02
+# A track that moves farther than this (frame widths and heights) between
+# two boxes this close in time is two things the tracker joined (a rider
+# ahead and the own glove); the rest goes on under a new id.
+JUMP = 0.25
+JUMP_DT = 0.5
+SPLIT_IDS = 3_000_000
 # VIDEOBROWSER_REDETECT=0 keeps to the scan's stored boxes.
 ENV = "VIDEOBROWSER_REDETECT"
+
+# Where the scene is when no rider is: the part of the frame a 9:16 crop
+# finds least dark (the dash, the fork and the screen are near black; road,
+# grass and sky are not), when it is this much less dark than the middle.
+DARK_V = 50
+SCENE_GAIN = 0.05
+_scenes: dict[tuple[str, float], list[tuple[float, float]]] = {}
 
 _lock = threading.Lock()
 _tracker: RiderTracker | None = None
@@ -100,6 +117,31 @@ def _decode(recording: Recording, window: ClipWindow, rotation: int) -> list[tup
     return out
 
 
+def scene_centres(frames: list[tuple[float, np.ndarray]]) -> list[tuple[float, float]]:
+    """(time, crop centre 0..1) per frame: where a full-height 9:16 crop
+    shows the least of the dark own bike; the middle when no side is clearly
+    better (``SCENE_GAIN``)."""
+    import cv2
+
+    out = []
+    for t, frame in frames:
+        small = cv2.resize(frame, (96, max(2, round(96 * frame.shape[0] / frame.shape[1]))), interpolation=cv2.INTER_AREA)
+        dark = (cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[:, :, 2] < DARK_V).mean(axis=0)
+        k = max(1, min(96, round(96 * small.shape[0] * 9 / 16 / small.shape[1])))
+        share = np.convolve(dark, np.ones(k) / k, mode="valid")
+        best = int(np.argmin(share))
+        middle = share[len(share) // 2]
+        cx = (best + k / 2) / 96 if share[best] < middle - SCENE_GAIN else 0.5
+        out.append((t, float(cx)))
+    return out
+
+
+def scene_samples(recording_id: str, window: ClipWindow) -> list[tuple[float, float]]:
+    """``scene_centres`` of the frames the last ``detect_window`` on this
+    window decoded; empty when it did not run."""
+    return _scenes.get((recording_id, round(window.t_start, 2)), [])
+
+
 def _scaled(p: TrackPoint, t: float, k: float, w: int, h: int, dx: float = 0.0, dy: float = 0.0) -> TrackPoint:
     return TrackPoint(
         t, p.x1 * k + dx, p.y1 * k + dy, p.x2 * k + dx, p.y2 * k + dy, p.conf, p.cls, p.track_id, w, h
@@ -123,6 +165,84 @@ def _link(band: list[TrackPoint], tracks: dict[int, list[TrackPoint]]) -> None:
         point = TrackPoint(p.t, p.x1, p.y1, p.x2, p.y2, p.conf, p.cls, tid, p.frame_w, p.frame_h)
         tracks.setdefault(tid, []).append(point)
         last[tid] = point
+
+
+def _mask_edges(profile_name: str) -> tuple[float | None, float | None, float | None]:
+    """(top of the ego mask along the frame's bottom, right edge of the one
+    along its left side, left edge of the one along its right side), frame
+    fractions; None where the profile has none."""
+    from videobrowser.profiles import PROFILES
+
+    profile = PROFILES.get(profile_name)
+    if profile is None:
+        return None, None, None
+    masks = profile.ego_masks
+    tops = [r.y for r in masks if r.w >= 0.9 and r.y + r.h >= 0.99 and r.y > 0.0]
+    lefts = [r.x + r.w for r in masks if r.h >= 0.9 and r.x <= 0.0 and r.w < 0.5]
+    rights = [r.x for r in masks if r.h >= 0.9 and r.x + r.w >= 0.99 and r.x > 0.5]
+    return min(tops, default=None), max(lefts, default=None), min(rights, default=None)
+
+
+def _half_masks(profile_name: str) -> list:
+    """The profile's ego masks that cover half the frame or more (the side
+    cameras' own bike): a box is the own bike when its centre lies in one,
+    so a rider crossing into it is not dropped for touching it."""
+    from videobrowser.profiles import PROFILES
+
+    profile = PROFILES.get(profile_name)
+    if profile is None:
+        return []
+    return [r for r in profile.ego_masks if r.w >= 0.5 and r.h >= 0.5]
+
+
+def split_jumps(tracks: dict[int, list[TrackPoint]]) -> dict[int, list[TrackPoint]]:
+    """Each track cut where it leaps across the frame (``JUMP``)."""
+    out: dict[int, list[TrackPoint]] = {}
+    next_id = SPLIT_IDS
+    for tid, points in tracks.items():
+        cur = tid
+        prev: TrackPoint | None = None
+        for p in sorted(points, key=lambda q: q.t):
+            if prev is not None and p.t - prev.t <= JUMP_DT:
+                (ax1, ay1, ax2, ay2), (bx1, by1, bx2, by2) = _norm(prev), _norm(p)
+                if abs((ax1 + ax2) - (bx1 + bx2)) / 2 > JUMP or abs((ay1 + ay2) - (by1 + by2)) / 2 > JUMP:
+                    cur, next_id = next_id, next_id + 1
+            elif prev is not None and cur != tid and p.t - prev.t > JUMP_DT:
+                pass  # a gap: stays with the piece it was in
+            out.setdefault(cur, []).append(
+                p if cur == tid else TrackPoint(p.t, p.x1, p.y1, p.x2, p.y2, p.conf, p.cls, cur, p.frame_w, p.frame_h)
+            )
+            prev = p
+    return out
+
+
+def off_mask(tracks: dict[int, list[TrackPoint]], profile_name: str) -> dict[int, list[TrackPoint]]:
+    """*tracks* without the boxes that run into the profile's ego masks: on
+    2025-05-24 GX-1399 the cockpit camera's own screen came out as a
+    motorcycle 0.9 wide ending at the bottom mask, and the gloves at the
+    side masks as people, and the crop swung to them. A rider passing at
+    the frame's side is followed once clear of it."""
+    top, left, right = _mask_edges(profile_name)
+    halves = _half_masks(profile_name)
+    if top is None and left is None and right is None and not halves:
+        return tracks
+
+    def ours(p: TrackPoint) -> bool:
+        x1, y1, x2, y2 = _norm(p)
+        cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+        return (
+            any(r.x <= cx <= r.x + r.w and r.y <= cy <= r.y + r.h for r in halves)
+            or (top is not None and y2 >= top - MASK_TOUCH)
+            or (left is not None and x1 <= left + MASK_TOUCH)
+            or (right is not None and x2 >= right - MASK_TOUCH)
+        )
+
+    out = {}
+    for tid, points in tracks.items():
+        kept = [p for p in points if not ours(p)]
+        if kept:
+            out[tid] = kept
+    return out
 
 
 def merge(
@@ -163,6 +283,7 @@ def detect_window(
         frames = _decode(recording, window, rotation)
         if not frames:
             return None
+        _scenes[(recording.recording_id, round(window.t_start, 2))] = scene_centres(frames)
         with _lock:
             tracker = _get_tracker()
             tracker.reset()
@@ -185,8 +306,10 @@ def detect_window(
                 x0, y0 = int(BAND[0] * fw), int(BAND[1] * fh)
                 crop = np.ascontiguousarray(frame[y0 : int(BAND[3] * fh), x0 : int(BAND[2] * fw)])
                 points = tracker.detect(crop, imgsz=BAND_IMGSZ)
+                bottom = crop.shape[0]
                 band.append((t, [
-                    _scaled(p, t, 1.0, fw, fh, x0, y0) for p in points if p.cls in (PERSON, MOTORCYCLE)
+                    _scaled(p, t, 1.0, fw, fh, x0, y0) for p in points
+                    if p.cls in (PERSON, MOTORCYCLE) and p.y2 < bottom * (1.0 - MASK_TOUCH)  # not cut off by the band
                 ]))
             tracker.reset()
         return merge(whole, band)
@@ -276,8 +399,8 @@ def window_tracks(
     (``keep_event_ids``), else the scan's *stored* ones."""
     fresh = detect_window(recording, window, rotation, profile_name)
     if fresh is None:
-        return stored
-    fresh = keep_event_ids(fresh, stored, window)
+        return off_mask(stored, profile_name)
+    fresh = off_mask(split_jumps(keep_event_ids(fresh, stored, window)), profile_name)
     found = sum(len(points) for points in fresh.values())
     kept = sum(1 for points in stored.values() for p in points if window.t_start <= p.t <= window.t_end)
     print(f"  {recording.recording_id}@{window.t_start:.0f}s: {found} rider box(es) found again (scan kept {kept})")

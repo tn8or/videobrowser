@@ -118,13 +118,31 @@ def test_turn_focus_looks_into_the_corner_mirrored_on_rear_camera():
 
 def test_focus_keeps_current_target_until_clearly_smaller():
     tracks = {
-        1: [_pt(0.0, 1, 0.3, w=0.10), _pt(0.2, 1, 0.3, w=0.10), _pt(0.4, 1, 0.3, w=0.05)],
-        2: [_pt(0.0, 2, 0.7, w=0.09), _pt(0.2, 2, 0.7, w=0.12), _pt(0.4, 2, 0.7, w=0.12)],
+        1: [_pt(t, 1, 0.3, w=w) for t, w in ((0.0, 0.10), (0.2, 0.10), (0.4, 0.05), (0.6, 0.05), (0.8, 0.05))],
+        2: [_pt(t, 2, 0.7, w=w) for t, w in ((0.0, 0.09), (0.2, 0.12), (0.4, 0.12), (0.6, 0.12), (0.8, 0.12))],
     }
     samples = focus_samples(_window(), tracks)
     # Starts on the larger rider, stays while the other is only a bit larger,
-    # switches once it is less than half the size of the biggest.
-    assert [round(s.cx, 1) for s in samples] == [0.3, 0.3, 0.7]
+    # switches once it is less than half the size of the biggest, and that
+    # far across the frame only once it has been so for JUMP_FRAMES frames.
+    assert [(s.t, round(s.cx, 1)) for s in samples] == [(0.0, 0.3), (0.2, 0.3), (0.8, 0.7)]
+
+
+def test_focus_does_not_swing_to_a_box_seen_for_a_frame_or_two():
+    rider = [_pt(0.2 * i, 1, 0.5, w=0.05) for i in range(10)]
+    glove = [_pt(0.8, 2, 0.15, w=0.12), _pt(1.0, 2, 0.15, w=0.12)]  # bigger, for two frames
+    samples = focus_samples(_window(), {1: rider[:4] + rider[6:], 2: glove})
+    assert all(round(s.cx, 1) == 0.5 for s in samples)
+
+
+def test_focus_follows_the_box_where_the_rider_was_when_the_tracker_swaps_ids():
+    a = [_pt(0.2 * i, 1 if i < 2 else 2, 0.5, w=0.06) for i in range(6)]
+    b = [_pt(0.2 * i, 2 if i < 2 else 1, 0.3, w=0.05) for i in range(6)]
+    tracks: dict = {}
+    for p in a + b:
+        tracks.setdefault(p.track_id, []).append(p)
+    samples = focus_samples(_window(), tracks)
+    assert [round(s.cx, 1) for s in samples] == [0.5] * 6
 
 
 def test_focus_ignores_points_outside_window():
@@ -445,3 +463,41 @@ def test_framing_a_corner_on_a_low_side_camera():
     # Other cameras and other moments keep the follow crop.
     assert framing(corner, "cockpit", 0.0) == ("follow", 0.5)
     assert framing(action, "ground", 0.0) == ("follow", 0.5)
+
+
+def test_crop_goes_back_to_the_fallback_once_the_rider_is_long_gone():
+    from videobrowser.vertical import RIDER_HOLD_S
+
+    fps = 5.0
+    samples = [FocusSample(0.2 * i, 0.8) for i in range(5)]
+    centers = crop_centers(samples, 0.0, int(20 * fps), fps, half_width=0.16, fallback=0.5)
+    assert centers[int((0.8 + RIDER_HOLD_S - 0.5) * fps)] > 0.75  # held a while
+    assert abs(centers[-1] - 0.5) < 0.01  # then still in the middle
+
+
+def test_zoom_only_on_4k_and_towards_a_rider_high_in_the_picture():
+    from videobrowser.vertical import ZOOM_MAX, sendcmd_boxes, zoom_boxes, zoom_path
+
+    fps = 5.0
+    high = [FocusSample(2.0 + 0.2 * i, 0.8, 0.1) for i in range(20)]  # 2-6 s, rider near the top
+    factor, ys = zoom_path(high, 0.0, 60, fps, 2160)
+    assert abs(factor[29] - ZOOM_MAX) < 0.05 and factor[0] < 1.01  # eased in
+    assert abs(factor[-1] - 1.0) < 0.01  # and out after the rider has gone
+    assert np.all(zoom_path(high, 0.0, 60, fps, 1520)[0] == 1.0)  # 2.7K: none
+    low = [FocusSample(2.0 + 0.2 * i, 0.8, 0.6) for i in range(20)]
+    assert np.all(zoom_path(low, 0.0, 60, fps, 2160)[0] == 1.0)  # rider low: none
+    centers = np.full(60, 0.8)
+    boxes = zoom_boxes(centers, factor, ys, 3840, 2160, 1216, 2160)
+    x, y, w, h = boxes[29]
+    assert (w, h) == (810, 1440) and y == 0 and x + w <= 3840 and h >= 1080
+    assert np.all(boxes % 2 == 0)
+    assert "crop@vc w 810, crop@vc h 1440" in sendcmd_boxes(boxes, fps)
+
+
+def test_with_no_rider_the_crop_keeps_to_the_scene():
+    scene = [(0.2 * i, 0.8) for i in range(50)]
+    rider = [_pt(0.2 * i, 1, 0.3) for i in range(5)]  # until 0.8 s
+    samples = focus_samples(_window(), {1: rider}, [], "front", scene)
+    assert [round(s.cx, 1) for s in samples if s.t <= 0.8] == [0.3] * 5
+    assert all(s.cx == 0.8 for s in samples if s.t > 0.8)
+    assert min(s.t for s in samples if s.t > 0.8) >= 0.8 + 3.0  # after the rider hold

@@ -101,6 +101,19 @@ FOLLOW_SHARE = 0.4
 WIDE_BLUR = 30
 WIDE_DIM = -0.15
 # Vertical output bitrate (the landscape exports use 60M for full-res frames).
+# Zoom (cockpit cameras, 4K sources): when the rider followed is high in
+# the picture (deep lean, the road only in an upper corner) a full-height
+# 9:16 cut is mostly dash; the crop then narrows up to ZOOM_MAX towards the
+# rider, keeping at least 1440 of the source's rows (sharper than 1080p).
+ZOOM_MAX = 1.5
+ZOOM_MIN_SRC_H = 2160
+# A rider centred this high (fraction of the height) starts the zoom, and
+# this much higher gets all of it.
+ZOOM_FROM_CY = 0.4
+ZOOM_SPAN = 0.2
+# The rider sits this far down the zoomed crop.
+ZOOM_RIDER_AT = 0.4
+
 _BITRATE = "20M"
 
 
@@ -108,6 +121,7 @@ _BITRATE = "20M"
 class FocusSample:
     t: float
     cx: float  # horizontal centre of interest, 0..1 of the frame width
+    cy: float | None = None  # vertical centre of the rider followed, 0..1 of the height
 
 
 def turn_focus(
@@ -155,11 +169,28 @@ def _edge_flicker(points: list[TrackPoint], window: ClipWindow) -> bool:
     return at_edge and p.height_frac >= OWN_FLICKER_MIN_HEIGHT_FRAC
 
 
+# The box followed a moment ago is the one this close to where it was
+# (frame fractions), whatever id the tracker gave it.
+SAME_PLACE_S = 0.5
+SAME_PLACE_GAP = 0.08
+# Moving the crop this far (frame fractions) to another box waits until it
+# was chosen this many frames in a row.
+JUMP_GAP = 0.15
+JUMP_FRAMES = 3
+
+
+def _centre_gap(p: TrackPoint, last: tuple[float, float, float]) -> float:
+    cx = 0.5 * (p.x1 + p.x2) / max(1, p.frame_w)
+    cy = 0.5 * (p.y1 + p.y2) / max(1, p.frame_h)
+    return max(abs(cx - last[1]), abs(cy - last[2]))
+
+
 def focus_samples(
     window: ClipWindow,
     tracks: dict[int, list[TrackPoint]],
     turns: list[TurnSample] | None = None,
     facing: str = "front",
+    scene: list[tuple[float, float]] | None = None,
 ) -> list[FocusSample]:
     """Where the action is over *window*, one sample per analysed frame.
 
@@ -200,6 +231,8 @@ def focus_samples(
 
     samples: list[FocusSample] = []
     current: int | None = None
+    last: tuple[float, float, float] | None = None  # (t, cx, cy) of the box followed
+    away = 0  # frames in a row the box chosen was far from the one followed
     for t in sorted(by_t):
         # Small boxes only for the rider already followed.
         points = [
@@ -213,10 +246,25 @@ def focus_samples(
         candidates = primary or points
         best = max(candidates, key=lambda p: p.area)
         kept = next((p for p in candidates if p.track_id == current), None)
+        if last is not None and t - last[0] <= SAME_PLACE_S:
+            # The tracker can swap ids between two boxes (a rider ahead and
+            # the own glove): the box where the followed one just was is it.
+            near = [p for p in candidates if _centre_gap(p, last) <= SAME_PLACE_GAP]
+            if near and (kept is None or _centre_gap(kept, last) > SAME_PLACE_GAP):
+                kept = min(near, key=lambda p: _centre_gap(p, last))
         chosen = kept if kept is not None and kept.area >= SWITCH_RATIO * best.area else best
+        if last is not None and t - last[0] <= SAME_PLACE_S * 2 and _centre_gap(chosen, last) > JUMP_GAP:
+            # Somewhere else entirely, just after the followed box was seen:
+            # only once it stays a few frames (a glove for a frame is not a rider).
+            away += 1
+            if away < JUMP_FRAMES:
+                continue
+        away = 0
         current = chosen.track_id
         cx = 0.5 * (chosen.x1 + chosen.x2) / max(1, chosen.frame_w)
-        samples.append(FocusSample(t, float(cx)))
+        cy = 0.5 * (chosen.y1 + chosen.y2) / max(1, chosen.frame_h)
+        last = (t, float(cx), float(cy))
+        samples.append(FocusSample(t, float(cx), float(cy)))
 
     rider_ts = np.array([s.t for s in samples], dtype=np.float64)
     for sample in turn_focus(turns or [], window.t_start, window.t_end, facing):
@@ -227,6 +275,19 @@ def focus_samples(
             if np.any((gap >= 0) & (gap < TURN_RIDER_GAP_S)) or np.any((gap <= 0) & (gap > -RIDER_HOLD_S)):
                 continue
         samples.append(sample)
+    # Last: where the scene is (``redetect.scene_centres``), so a crop with
+    # no rider and no corner to look into stays off the own bike.
+    taken = np.array(sorted(s.t for s in samples), dtype=np.float64)
+    for t, cx in scene or []:
+        if not window.t_start <= t <= window.t_end:
+            continue
+        if len(rider_ts):
+            gap = rider_ts - t
+            if np.any((gap >= 0) & (gap < TURN_RIDER_GAP_S)) or np.any((gap <= 0) & (gap > -RIDER_HOLD_S)):
+                continue
+        if len(taken) and np.min(np.abs(taken - t)) < 0.5:
+            continue
+        samples.append(FocusSample(t, cx))
     samples.sort(key=lambda s: s.t)
     return samples
 
@@ -235,6 +296,16 @@ def rider_share(window: ClipWindow, riders: list[FocusSample], fps: float = 5.0)
     """Share of *window*'s analysed frames (*fps*, the scan's rate) with a rider sample."""
     frames = max(1.0, (window.t_end - window.t_start) * fps)
     return min(1.0, len({round(s.t, 2) for s in riders}) / frames)
+
+
+def zooms(profile_name: str) -> bool:
+    """Whether a profile's crop may zoom (``zoom_path``) and keeps to the
+    scene with no rider (``redetect.scene_centres``): cameras with the own
+    bike along the bottom of the picture (cockpit)."""
+    from videobrowser.profiles import PROFILES
+
+    profile = PROFILES.get(profile_name)
+    return profile is not None and profile.ego_side == "bottom"
 
 
 def framing(window: ClipWindow, profile_name: str, riders_seen: float) -> tuple[str, float]:
@@ -295,7 +366,23 @@ def crop_centers(
         # Subject appears later: open on the fallback and pan in just before.
         ts = np.concatenate(([t_start, ts[0] - LEAD_IN_S], ts))
         xs = np.concatenate(([fallback, fallback], xs))
-    # Holds the last sample after the subject leaves.
+    # Holds the last sample after the subject leaves, for RIDER_HOLD_S; then
+    # back to the fallback (a still crop) until the next one shows up.
+    t_end = t_start + n / fps
+    ets, exs = [float(ts[0])], [float(xs[0])]
+    for k in range(1, len(ts) + 1):
+        nxt = float(ts[k]) if k < len(ts) else t_end + RIDER_HOLD_S + 2 * LEAD_IN_S
+        prev = ets[-1]
+        if nxt - prev > RIDER_HOLD_S + 2 * LEAD_IN_S:
+            ets += [prev + RIDER_HOLD_S, prev + RIDER_HOLD_S + LEAD_IN_S]
+            exs += [exs[-1], fallback]
+            if k < len(ts):
+                ets.append(nxt - LEAD_IN_S)
+                exs.append(fallback)
+        if k < len(ts):
+            ets.append(nxt)
+            exs.append(float(xs[k]))
+    ts, xs = np.array(ets), np.array(exs)
     raw = np.clip(np.interp(frame_t, ts, xs), lo, hi)
 
     alpha = 1.0 - math.exp(-1.0 / max(1e-6, fps * SMOOTH_TAU))
@@ -310,6 +397,51 @@ def crop_centers(
     for i in range(1, n):
         out[i] = out[i - 1] + min(max(smooth[i] - out[i - 1], -step), step)
     return np.clip(out, lo, hi)
+
+
+def zoom_path(
+    samples: list[FocusSample], t_start: float, n_frames: int, fps: float, src_h: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per frame: zoom factor (1 = full height) and the vertical centre of
+    interest (0..1), eased in and out like the pan (``crop_centers``); no
+    zoom on a crop under ``ZOOM_MIN_SRC_H`` rows."""
+    n = max(1, n_frames)
+    riders = [s for s in samples if s.cy is not None]
+    if src_h < ZOOM_MIN_SRC_H or not riders:
+        return np.ones(n), np.full(n, 0.5)
+    amount = [
+        FocusSample(s.t, float(np.clip((ZOOM_FROM_CY - s.cy) / ZOOM_SPAN, 0.0, 1.0))) for s in riders
+    ]
+    a = crop_centers(amount, t_start, n, fps, half_width=0.0, fallback=0.0)
+    y = crop_centers([FocusSample(s.t, float(s.cy)) for s in riders], t_start, n, fps, half_width=0.0, fallback=0.5)
+    return 1.0 + (ZOOM_MAX - 1.0) * a, y
+
+
+def zoom_boxes(
+    centers: np.ndarray, zoom: np.ndarray, ys: np.ndarray, src_w: int, src_h: int, crop_w: int, crop_h: int
+) -> np.ndarray:
+    """(x, y, w, h) per frame, even pixels, of the crop zoomed by *zoom*:
+    centred on *centers* across, with the rider ``ZOOM_RIDER_AT`` down it."""
+    w = np.round(crop_w / zoom).astype(np.int64)
+    h = np.round(crop_h / zoom).astype(np.int64)
+    w, h = w - w % 2, h - h % 2
+    x = np.clip(np.round(centers * src_w - w / 2.0).astype(np.int64), 0, src_w - w)
+    top = (src_h - crop_h) // 2
+    y = np.clip(np.round(ys * src_h - ZOOM_RIDER_AT * h).astype(np.int64), top, top + crop_h - h)
+    return np.stack([x - x % 2, y - y % 2, w, h], axis=1)
+
+
+def sendcmd_boxes(boxes: np.ndarray, fps: float, target: str = "crop@vc") -> str:
+    """``sendcmd`` lines moving and sizing the crop when its box changes."""
+    lines: list[str] = []
+    prev: tuple[int, ...] | None = None
+    for i, box in enumerate(boxes.tolist()):
+        box = tuple(int(v) for v in box)
+        if box != prev:
+            x, y, w, h = box
+            lines.append(f"{i / fps:.4f} {target} w {w}, {target} h {h}, {target} x {x}, {target} y {y};")
+            prev = box
+    return "\n".join(lines) + "\n"
 
 
 def crop_offsets(centers: np.ndarray, src_w: int, crop_w: int) -> np.ndarray:
@@ -360,6 +492,7 @@ def _render(
     rotation: int,
     work: Path,
     layout: str = "follow",
+    boxes: np.ndarray | None = None,
 ) -> None:
     crop_y = max(0, (src.height - crop_h) // 2)
     crop_y -= crop_y % 2
@@ -377,10 +510,16 @@ def _render(
         )
     else:
         cmds = work / "crop.cmd"
-        cmds.write_text(sendcmd_script(offsets, src.fps))
+        if boxes is not None:
+            # Zoomed: the crop changes size too; the scale after it follows.
+            cmds.write_text(sendcmd_boxes(boxes, src.fps))
+            x0, y0, w0, h0 = (int(v) for v in boxes[0])
+        else:
+            cmds.write_text(sendcmd_script(offsets, src.fps))
+            x0, y0, w0, h0 = int(offsets[0]), crop_y, crop_w, crop_h
         chain += [
             f"sendcmd=f='{_filter_path(cmds)}'",
-            f"crop@vc={crop_w}:{crop_h}:{int(offsets[0])}:{crop_y}",
+            f"crop@vc={w0}:{h0}:{x0}:{y0}",
             f"scale={OUT_W}:{OUT_H}:flags=lanczos",
             "setsar=1",
         ]
@@ -494,9 +633,12 @@ def export_vertical(
     fallback_cx: float = 0.5,
     overlay_factory: Optional[Callable[[int, int, float], Any]] = None,
     layout: str = "follow",
+    zoom: bool = False,
 ) -> Path:
     """Write a 1080x1920 follow-cam copy of *window* to *dest*; *layout*
-    "wide" shows the whole width instead (``framing``).
+    "wide" shows the whole width instead (``framing``). *zoom*: narrow the
+    crop towards a rider high in the picture (``zoom_path``; cockpit
+    cameras, see ``zooms``).
 
     *overlay_factory(width, height, fps)* returns an object with
     ``frame_for(idx) -> bytes | None`` (BGRA frames), or None for no overlay.
@@ -541,6 +683,11 @@ def export_vertical(
             fallback=fallback_cx,
         )
         offsets = crop_offsets(centers, src.width, crop_w)
+        boxes = None
+        if zoom and layout == "follow":
+            factor, ys = zoom_path(samples, window.t_start, n_frames, src.fps, crop_h)
+            if float(factor.max()) > 1.0 + 1e-3:
+                boxes = zoom_boxes(centers, factor, ys, src.width, src.height, crop_w, crop_h)
         factory = None
         first = overlay_factory(OUT_W, OUT_H, src.fps) if overlay_factory else None
         if first is not None:
@@ -551,5 +698,5 @@ def export_vertical(
                 # Sources are stateful, so each encode attempt gets a fresh one.
                 return pending.pop() if pending else overlay_factory(OUT_W, OUT_H, fps)
 
-        _render(src, dest, offsets, crop_w, crop_h, n_frames, factory, enc_rotation, work, layout)
+        _render(src, dest, offsets, crop_w, crop_h, n_frames, factory, enc_rotation, work, layout, boxes)
     return dest

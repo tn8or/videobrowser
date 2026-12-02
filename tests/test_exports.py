@@ -40,7 +40,7 @@ def test_verticals_follow_scan_tracks_and_overlay_only_when_sure(tmp_path, monke
     monkeypatch.setattr(rbs, "recording_start_utc", lambda rec, ctx: 1785571200.0)
     calls = []
 
-    def fake_export(recording, window, dest, rotation, samples, overlay_factory=None, fallback_cx=0.5, layout="follow"):
+    def fake_export(recording, window, dest, rotation, samples, overlay_factory=None, fallback_cx=0.5, layout="follow", zoom=False):
         calls.append((window, samples, overlay_factory))
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(b"v")
@@ -259,3 +259,12 @@ def test_corner_pairs_for_one_recording_skip_clip_windows_and_other_recordings(m
     clip = ({"id": 7}, ClipWindow(95.0, 105.0, "F", ["nearby_rider"], 1.0, []))
     assert len(_corner_pairs({"d": day}, meta, [clip], 40.0)) == 1  # the corner at 100 s is already a clip
     assert _corner_pairs(None, meta, [], 40.0) == []
+
+
+def test_a_copy_is_skipped_whatever_the_speed_checks():
+    from videobrowser.exports import _a_copy
+
+    copied = {"trimmedGX011399": ("GX-1399", 0.0)}
+    assert _a_copy(copied, {"date_label": "2025-05-24", "recording_id": "trimmedGX011399"})
+    assert not _a_copy(copied, {"date_label": "2025-05-24", "recording_id": "GX-1399"})
+    assert not _a_copy({}, {"date_label": "2025-05-24", "recording_id": "x"})
