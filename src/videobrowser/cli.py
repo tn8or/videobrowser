@@ -256,7 +256,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--set",
         action="append",
         default=[],
-        metavar="CAMERA=front|rear",
+        metavar="CAMERA=front|rear|side",
         help="Fix the facing by hand for every recording whose id contains CAMERA, e.g. GX=front "
         "(repeatable; kept for later scans)",
     )
@@ -287,6 +287,11 @@ def build_parser() -> argparse.ArgumentParser:
     profiles_p.add_argument(
         "--set", action="append", default=[], metavar="RECORDING=PROFILE",
         help="Add a map entry by hand, e.g. trackday_GX-1434=cockpit@0 (repeatable)",
+    )
+    profiles_p.add_argument(
+        "--write-roles", action="store_true",
+        help="Make the cameras your \"wrong camera\" tags single out side cameras (not front): "
+        "no extra angles, no corner moments (scan.sqlite is backed up first)",
     )
 
     proxies_p = sub.add_parser(
@@ -564,8 +569,8 @@ def facing_cmd(args: argparse.Namespace) -> int:
     overrides = []
     for item in args.set:
         camera, _, way = item.partition("=")
-        if not camera or way not in ("front", "rear"):
-            print(f"--set wants CAMERA=front or CAMERA=rear, got {item!r}", file=sys.stderr)
+        if not camera or way not in ("front", "rear", "side"):
+            print(f"--set wants CAMERA=front, CAMERA=rear or CAMERA=side, got {item!r}", file=sys.stderr)
             return 2
         overrides.append((camera, way))
     db = ScanDB.open(out / "scan.sqlite")
@@ -659,6 +664,36 @@ def profiles_cmd(args: argparse.Namespace) -> int:
             print(f"--set wants RECORDING=PROFILE, got {item!r}", file=sys.stderr)
             return 1
         extra[rid] = prof
+    from videobrowser.profile_check import SIDE_MIN_WRONG, side_cameras
+    from videobrowser.ratings import RatingsDB
+
+    ratings = RatingsDB.open()
+    db = ScanDB.open(out / "scan.sqlite")
+    try:
+        sides = side_cameras(db, ratings)
+        if sides:
+            print(f"side cameras by your \"wrong camera\" tags (at least {SIDE_MIN_WRONG}, half the votes or more):")
+            for r in sides:
+                print(f"  {r['date_label']}  {r['recording_id']} ({r['profile']}): {r['facing']} -> side, "
+                      f"wrong camera on {r['wrong']} of {r['voted']} voted moment(s)")
+        else:
+            print("side cameras by your \"wrong camera\" tags: none to change")
+        if args.write_roles and sides:
+            import shutil
+            from datetime import datetime
+
+            backup = out / "backups" / f"scan-before-roles-{datetime.now():%Y-%m-%d-%H%M%S}.sqlite"
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            db.conn.commit()
+            shutil.copy2(out / "scan.sqlite", backup)
+            for r in sides:
+                # By its whole id, so a rescan keeps it (``facing``'s hand-set roles).
+                db.set_facing_override(r["recording_id"], "side")
+                db.set_facing(r["recording_id"], "side")
+            print(f"wrote {len(sides)} role(s); backup: {backup}; run shorts again to use them")
+    finally:
+        db.close()
+        ratings.close()
     if args.write_map:
         data = camera_map(mismatches, extra)
         args.write_map.write_text(json.dumps(data, indent=2), encoding="utf-8")
