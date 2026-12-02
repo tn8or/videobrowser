@@ -119,3 +119,18 @@ def test_the_rating_page_finds_the_scan_dir_when_started_on_a_subfolder(tmp_path
     done = sync_nudge(db, key, 1, -1.6, 0, out / "shorts")  # rate -o OUT/shorts
     db.close()
     assert done["recording"] == "FRONT" and abs(done["after"] - 988.4) < 1e-9
+
+
+def test_chained_relative_overrides_follow_each_other_in_order():
+    clocks = [CameraClock(r, 1000.0, 600.0, []) for r in ("A", "B", "C")]
+    clocks[2].start_utc = 1010.0  # C's sync moved since the nudges were saved
+    overrides = {  # A first, though it leans on B, which leans on C
+        "A": {"start_utc": 0.0, "relative_to": "B", "relative_s": 1.0},
+        "B": {"start_utc": 0.0, "relative_to": "C", "relative_s": 2.0},
+    }
+    apply_overrides(clocks, overrides)
+    assert [c.start_utc for c in clocks] == [1013.0, 1012.0, 1010.0]
+    loop = [CameraClock(r, 1000.0, 600.0, []) for r in ("A", "B")]
+    apply_overrides(loop, {"A": {"start_utc": 5.0, "relative_to": "B", "relative_s": 1.0},
+                           "B": {"start_utc": 6.0, "relative_to": "A", "relative_s": -1.0}})
+    assert [c.start_utc for c in loop] == [5.0, 6.0]

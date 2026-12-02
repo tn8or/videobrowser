@@ -320,13 +320,23 @@ def apply_overrides(clocks: list[CameraClock], overrides: dict[str, dict] | None
         else:
             clock.start_utc = float(o["start_utc"])
             clock.source = "manual"
-    for clock, other, rel in relative:
-        if other.start_utc is None:
-            clock.start_utc = float(overrides[clock.recording_id]["start_utc"])
-        else:
-            clock.start_utc = other.start_utc + rel
-        clock.source = "manual"
-        print(f"  sync {clock.recording_id}: set by hand ({rel:+.2f} s from {other.recording_id})")
+    # In the order they lean on each other: A kept to B, B to C places B first.
+    while relative:
+        waiting = {clock.recording_id for clock, _other, _rel in relative}
+        ready = [r for r in relative if r[1].recording_id not in waiting]
+        if not ready:  # a loop (A to B, B to A): the starts they were saved with
+            for clock, _other, _rel in relative:
+                clock.start_utc = float(overrides[clock.recording_id]["start_utc"])
+                clock.source = "manual"
+            break
+        for clock, other, rel in ready:
+            if other.start_utc is None:
+                clock.start_utc = float(overrides[clock.recording_id]["start_utc"])
+            else:
+                clock.start_utc = other.start_utc + rel
+            clock.source = "manual"
+            print(f"  sync {clock.recording_id}: set by hand ({rel:+.2f} s from {other.recording_id})")
+        relative = [r for r in relative if r not in ready]
 
 
 def _align(clocks: list[CameraClock], racebox_offset, use_audio: bool) -> None:

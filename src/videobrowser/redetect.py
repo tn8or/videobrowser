@@ -197,6 +197,73 @@ def detect_window(
         return None
 
 
+# A fresh box is the stored event rider's when they overlap this much
+# (frame fractions), at times this close.
+EVENT_IOU = 0.3
+EVENT_DT = 0.15
+OTHER_IDS = 2_000_000
+
+
+def _norm(p: TrackPoint) -> tuple[float, float, float, float]:
+    w, h = max(1, p.frame_w), max(1, p.frame_h)
+    return p.x1 / w, p.y1 / h, p.x2 / w, p.y2 / h
+
+
+def _iou(a: TrackPoint, b: TrackPoint) -> float:
+    ax1, ay1, ax2, ay2 = _norm(a)
+    bx1, by1, bx2, by2 = _norm(b)
+    iw, ih = max(0.0, min(ax2, bx2) - max(ax1, bx1)), max(0.0, min(ay2, by2) - max(ay1, by1))
+    inter = iw * ih
+    union = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def keep_event_ids(
+    fresh: dict[int, list[TrackPoint]], stored: dict[int, list[TrackPoint]], window: ClipWindow
+) -> dict[int, list[TrackPoint]]:
+    """*fresh* tracks with the ids the window's events name: the fresh
+    tracker starts its ids anew, and ``focus_samples`` puts the event's
+    rider first by its scan id. A fresh track takes the id of the event
+    track it overlaps most often; an event track no fresh one matches is
+    kept as the scan stored it; other fresh tracks move out of the way."""
+    event_ids: set[int] = set()
+    for event in window.events:
+        try:
+            event_ids.add(int(event.track_id))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            pass
+    event_ids &= set(stored)
+    if not event_ids:
+        return fresh
+    rename: dict[int, int] = {}
+    for eid in sorted(event_ids):
+        points = [p for p in stored[eid] if window.t_start <= p.t <= window.t_end]
+        best, hits = None, 0
+        for fid, track in fresh.items():
+            if fid in rename:
+                continue
+            n = sum(
+                1 for q in track
+                if any(abs(q.t - p.t) <= EVENT_DT and _iou(q, p) >= EVENT_IOU for p in points)
+            )
+            if n > hits:
+                best, hits = fid, n
+        if best is not None:
+            rename[best] = eid
+    out: dict[int, list[TrackPoint]] = {}
+    spare = OTHER_IDS
+    for fid, track in fresh.items():
+        tid = rename.get(fid)
+        if tid is None:
+            tid = fid
+            if tid in event_ids:
+                tid, spare = spare, spare + 1
+        out[tid] = [TrackPoint(p.t, p.x1, p.y1, p.x2, p.y2, p.conf, p.cls, tid, p.frame_w, p.frame_h) for p in track]
+    for eid in event_ids - set(out):
+        out[eid] = stored[eid]
+    return out
+
+
 def window_tracks(
     recording: Recording,
     window: ClipWindow,
@@ -205,10 +272,12 @@ def window_tracks(
     stored: dict[int, list[TrackPoint]],
 ) -> dict[int, list[TrackPoint]]:
     """The tracks the crop of *window* follows: looked for again
-    (``detect_window``), else the scan's *stored* ones."""
+    (``detect_window``) with the events' riders kept under their ids
+    (``keep_event_ids``), else the scan's *stored* ones."""
     fresh = detect_window(recording, window, rotation, profile_name)
     if fresh is None:
         return stored
+    fresh = keep_event_ids(fresh, stored, window)
     found = sum(len(points) for points in fresh.values())
     kept = sum(1 for points in stored.values() for p in points if window.t_start <= p.t <= window.t_end)
     print(f"  {recording.recording_id}@{window.t_start:.0f}s: {found} rider box(es) found again (scan kept {kept})")
