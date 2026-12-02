@@ -511,9 +511,10 @@ CORNER_PROMINENCE = 8.0
 CORNER_BINS = 200
 
 
-def read_gps(chapters: list[dict]) -> list[list[float]]:
+def read_gps(chapters: list[dict]) -> list[list[float]] | None:
     """``[[t, lat, lon], ...]`` on recording time from the chapters' GoPro
-    GPS, ``GPS_HZ`` a second; empty without GPS."""
+    GPS, ``GPS_HZ`` a second; empty without GPS, ``None`` when a chapter
+    could not be read (so the caller can try again later)."""
     from pathlib import Path
 
     from videobrowser.probe import probe
@@ -528,7 +529,7 @@ def read_gps(chapters: list[dict]) -> list[list[float]]:
                 continue
             blob = extract_gpmd_bytes(path, info.gpmd_index)
         except Exception:
-            continue
+            return None
         if not blob:
             continue
         fixes = gps_fixes(blob)
@@ -735,8 +736,13 @@ def _gps_for(db, rid: str, chapters: str, read: bool) -> np.ndarray:
         rows = json.loads(row[0])
     elif read:
         rows = read_gps(json.loads(chapters))
-        db.conn.execute("INSERT OR REPLACE INTO lap_gps(recording_id, samples) VALUES (?, ?)", (rid, json.dumps(rows)))
-        db.conn.commit()
+        if rows is None:
+            rows = []
+        else:
+            db.conn.execute(
+                "INSERT OR REPLACE INTO lap_gps(recording_id, samples) VALUES (?, ?)", (rid, json.dumps(rows))
+            )
+            db.conn.commit()
     else:
         rows = []
     return np.asarray(rows, dtype=np.float64).reshape(-1, 3)
@@ -1009,7 +1015,7 @@ def best_laps(results: list[RecordingResult]) -> dict[str, BestLap]:
 
 
 def lap_time_text(seconds: float) -> str:
-    m, s = divmod(seconds, 60.0)
+    m, s = divmod(round(seconds, 1), 60.0)
     return f"{int(m)}:{s:04.1f}"
 
 

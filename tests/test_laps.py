@@ -206,3 +206,32 @@ def test_analyse_stores_laps_and_cli_parses(tmp_path):
     db.close()
     args = build_parser().parse_args(["laps", "-o", str(tmp_path), "--no-gps", "--cut"])
     assert args.cmd == "laps" and args.no_gps and args.cut
+
+
+def test_lap_time_text_rounds_before_splitting_minutes():
+    assert laps.lap_time_text(119.96) == "2:00.0"
+    assert laps.lap_time_text(59.96) == "1:00.0"
+    assert laps.lap_time_text(83.44) == "1:23.4"
+
+
+def test_failed_gps_read_is_not_cached(tmp_path, monkeypatch):
+    db = ScanDB.open(tmp_path / "scan.sqlite")
+    db.conn.executescript(laps.SCHEMA)
+    chapters = json.dumps([{"path": "x.mp4", "offset": 0.0, "duration": 10.0}])
+    monkeypatch.setattr(laps, "read_gps", lambda chapters: None)
+    assert laps._gps_for(db, "rec", chapters, read=True).shape == (0, 3)
+    assert db.conn.execute("SELECT COUNT(*) FROM lap_gps").fetchone()[0] == 0
+    monkeypatch.setattr(laps, "read_gps", lambda chapters: [[0.0, 55.0, 13.0]])
+    assert laps._gps_for(db, "rec", chapters, read=True).shape == (1, 3)
+    assert db.conn.execute("SELECT COUNT(*) FROM lap_gps").fetchone()[0] == 1
+    db.close()
+
+
+def test_read_gps_gives_none_when_a_chapter_fails(monkeypatch):
+    import videobrowser.probe as probe_mod
+
+    def boom(path):
+        raise OSError("share gone")
+
+    monkeypatch.setattr(probe_mod, "probe", boom)
+    assert laps.read_gps([{"path": "x.mp4", "offset": 0.0, "duration": 10.0}]) is None
