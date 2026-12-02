@@ -626,7 +626,7 @@ def test_a_piece_cut_from_source_follows_the_rider_the_scan_boxed(monkeypatch):
     day = shorts.DayData("2026-08-01", {"F": CameraClock("F", 1000.0, 200.0, [])}, {"F": "cockpit"}, {"F": 0}, [], [])
     day.gps["F"] = ([], [])
     # A rider on the left of a 1920-wide frame, from 2 s into the piece.
-    day.tracks["F"] = [[7, 52.0 + i * 0.2, 150.0, 400.0, 350.0, 700.0, 1920, 1080] for i in range(20)]
+    day.tracks["F"] = [[7, 52.0 + i * 0.2, 200.0, 400.0, 400.0, 700.0, 1920, 1080] for i in range(20)]
     seen = {}
 
     def fake_export(recording, window, dest, rotation, focus, **kw):
@@ -635,7 +635,7 @@ def test_a_piece_cut_from_source_follows_the_rider_the_scan_boxed(monkeypatch):
 
     monkeypatch.setattr(vertical, "export_vertical", fake_export)
     shorts._from_source(day, Segment("F", 50.0, 58.0), Path("x.mp4"))
-    assert seen["focus"] and all(s.cx == pytest.approx(250 / 1920) for s in seen["focus"])
+    assert seen["focus"] and all(s.cx == pytest.approx(300 / 1920) for s in seen["focus"])
 
 
 def test_collect_short_gives_each_piece_its_start_on_the_day_clock(tmp_path, monkeypatch):

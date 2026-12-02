@@ -45,3 +45,22 @@ def test_the_event_rider_keeps_its_scan_id_after_looking_again():
     assert all(p.track_id == OTHER_IDS for p in out[OTHER_IDS])
     # No fresh match: the stored event track stays.
     assert keep_event_ids({1: fresh[1]}, stored, window)[1] == stored[1]
+
+
+def test_boxes_running_into_the_cockpit_masks_are_the_own_bike():
+    from videobrowser.redetect import off_mask
+
+    screen = TrackPoint(1.0, 0.06 * 960, 0.0, 0.9 * 960, 0.71 * 540, 0.5, 3, 1, 960, 540)  # ends at the dash mask
+    glove = TrackPoint(1.0, 0.07 * 960, 300, 0.3 * 960, 380, 0.5, 0, 2, 960, 540)  # at the left mask
+    rider = _p(1.0, 0.5, 3)
+    out = off_mask({1: [screen], 2: [glove], 3: [rider]}, "cockpit")
+    assert list(out) == [3]
+    assert off_mask({1: [screen]}, "") == {1: [screen]}  # no profile, no masks
+
+
+def test_a_track_that_leaps_across_the_frame_is_split():
+    from videobrowser.redetect import SPLIT_IDS, split_jumps
+
+    out = split_jumps({4: [_p(1.0, 0.5, 4), _p(1.2, 0.52, 4), _p(1.4, 0.2, 4), _p(1.6, 0.21, 4)]})
+    assert [round((p.x1 + p.x2) / 2 / p.frame_w, 2) for p in out[4]] == [0.5, 0.52]
+    assert [p.track_id for p in out[SPLIT_IDS]] == [SPLIT_IDS, SPLIT_IDS]

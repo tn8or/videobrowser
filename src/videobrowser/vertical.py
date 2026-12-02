@@ -155,6 +155,22 @@ def _edge_flicker(points: list[TrackPoint], window: ClipWindow) -> bool:
     return at_edge and p.height_frac >= OWN_FLICKER_MIN_HEIGHT_FRAC
 
 
+# The box followed a moment ago is the one this close to where it was
+# (frame fractions), whatever id the tracker gave it.
+SAME_PLACE_S = 0.5
+SAME_PLACE_GAP = 0.08
+# Moving the crop this far (frame fractions) to another box waits until it
+# was chosen this many frames in a row.
+JUMP_GAP = 0.15
+JUMP_FRAMES = 3
+
+
+def _centre_gap(p: TrackPoint, last: tuple[float, float, float]) -> float:
+    cx = 0.5 * (p.x1 + p.x2) / max(1, p.frame_w)
+    cy = 0.5 * (p.y1 + p.y2) / max(1, p.frame_h)
+    return max(abs(cx - last[1]), abs(cy - last[2]))
+
+
 def focus_samples(
     window: ClipWindow,
     tracks: dict[int, list[TrackPoint]],
@@ -200,6 +216,8 @@ def focus_samples(
 
     samples: list[FocusSample] = []
     current: int | None = None
+    last: tuple[float, float, float] | None = None  # (t, cx, cy) of the box followed
+    away = 0  # frames in a row the box chosen was far from the one followed
     for t in sorted(by_t):
         # Small boxes only for the rider already followed.
         points = [
@@ -213,9 +231,24 @@ def focus_samples(
         candidates = primary or points
         best = max(candidates, key=lambda p: p.area)
         kept = next((p for p in candidates if p.track_id == current), None)
+        if last is not None and t - last[0] <= SAME_PLACE_S:
+            # The tracker can swap ids between two boxes (a rider ahead and
+            # the own glove): the box where the followed one just was is it.
+            near = [p for p in candidates if _centre_gap(p, last) <= SAME_PLACE_GAP]
+            if near and (kept is None or _centre_gap(kept, last) > SAME_PLACE_GAP):
+                kept = min(near, key=lambda p: _centre_gap(p, last))
         chosen = kept if kept is not None and kept.area >= SWITCH_RATIO * best.area else best
+        if last is not None and t - last[0] <= SAME_PLACE_S * 2 and _centre_gap(chosen, last) > JUMP_GAP:
+            # Somewhere else entirely, just after the followed box was seen:
+            # only once it stays a few frames (a glove for a frame is not a rider).
+            away += 1
+            if away < JUMP_FRAMES:
+                continue
+        away = 0
         current = chosen.track_id
         cx = 0.5 * (chosen.x1 + chosen.x2) / max(1, chosen.frame_w)
+        cy = 0.5 * (chosen.y1 + chosen.y2) / max(1, chosen.frame_h)
+        last = (t, float(cx), float(cy))
         samples.append(FocusSample(t, float(cx)))
 
     rider_ts = np.array([s.t for s in samples], dtype=np.float64)
@@ -295,7 +328,23 @@ def crop_centers(
         # Subject appears later: open on the fallback and pan in just before.
         ts = np.concatenate(([t_start, ts[0] - LEAD_IN_S], ts))
         xs = np.concatenate(([fallback, fallback], xs))
-    # Holds the last sample after the subject leaves.
+    # Holds the last sample after the subject leaves, for RIDER_HOLD_S; then
+    # back to the fallback (a still crop) until the next one shows up.
+    t_end = t_start + n / fps
+    ets, exs = [float(ts[0])], [float(xs[0])]
+    for k in range(1, len(ts) + 1):
+        nxt = float(ts[k]) if k < len(ts) else t_end + RIDER_HOLD_S + 2 * LEAD_IN_S
+        prev = ets[-1]
+        if nxt - prev > RIDER_HOLD_S + 2 * LEAD_IN_S:
+            ets += [prev + RIDER_HOLD_S, prev + RIDER_HOLD_S + LEAD_IN_S]
+            exs += [exs[-1], fallback]
+            if k < len(ts):
+                ets.append(nxt - LEAD_IN_S)
+                exs.append(fallback)
+        if k < len(ts):
+            ets.append(nxt)
+            exs.append(float(xs[k]))
+    ts, xs = np.array(ets), np.array(exs)
     raw = np.clip(np.interp(frame_t, ts, xs), lo, hi)
 
     alpha = 1.0 - math.exp(-1.0 / max(1e-6, fps * SMOOTH_TAU))

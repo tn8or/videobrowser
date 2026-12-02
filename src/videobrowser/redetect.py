@@ -47,6 +47,16 @@ SAME_BOX = 0.04
 LINK_GAP_S = 1.0
 LINK_DX = 0.1
 BAND_IDS = 1_000_000
+# A box whose lower edge comes this close (frame heights) to the top of the
+# profile's bottom ego mask, or to the band's lower edge, is cut off there:
+# the own bike's screen and dash seen above the mask, not a rider ahead.
+MASK_TOUCH = 0.02
+# A track that moves farther than this (frame widths and heights) between
+# two boxes this close in time is two things the tracker joined (a rider
+# ahead and the own glove); the rest goes on under a new id.
+JUMP = 0.25
+JUMP_DT = 0.5
+SPLIT_IDS = 3_000_000
 # VIDEOBROWSER_REDETECT=0 keeps to the scan's stored boxes.
 ENV = "VIDEOBROWSER_REDETECT"
 
@@ -125,6 +135,69 @@ def _link(band: list[TrackPoint], tracks: dict[int, list[TrackPoint]]) -> None:
         last[tid] = point
 
 
+def _mask_edges(profile_name: str) -> tuple[float | None, float | None, float | None]:
+    """(top of the ego mask along the frame's bottom, right edge of the one
+    along its left side, left edge of the one along its right side), frame
+    fractions; None where the profile has none."""
+    from videobrowser.profiles import PROFILES
+
+    profile = PROFILES.get(profile_name)
+    if profile is None:
+        return None, None, None
+    masks = profile.ego_masks
+    tops = [r.y for r in masks if r.w >= 0.9 and r.y + r.h >= 0.99 and r.y > 0.0]
+    lefts = [r.x + r.w for r in masks if r.h >= 0.9 and r.x <= 0.0 and r.w < 0.5]
+    rights = [r.x for r in masks if r.h >= 0.9 and r.x + r.w >= 0.99 and r.x > 0.5]
+    return min(tops, default=None), max(lefts, default=None), min(rights, default=None)
+
+
+def split_jumps(tracks: dict[int, list[TrackPoint]]) -> dict[int, list[TrackPoint]]:
+    """Each track cut where it leaps across the frame (``JUMP``)."""
+    out: dict[int, list[TrackPoint]] = {}
+    next_id = SPLIT_IDS
+    for tid, points in tracks.items():
+        cur = tid
+        prev: TrackPoint | None = None
+        for p in sorted(points, key=lambda q: q.t):
+            if prev is not None and p.t - prev.t <= JUMP_DT:
+                (ax1, ay1, ax2, ay2), (bx1, by1, bx2, by2) = _norm(prev), _norm(p)
+                if abs((ax1 + ax2) - (bx1 + bx2)) / 2 > JUMP or abs((ay1 + ay2) - (by1 + by2)) / 2 > JUMP:
+                    cur, next_id = next_id, next_id + 1
+            elif prev is not None and cur != tid and p.t - prev.t > JUMP_DT:
+                pass  # a gap: stays with the piece it was in
+            out.setdefault(cur, []).append(
+                p if cur == tid else TrackPoint(p.t, p.x1, p.y1, p.x2, p.y2, p.conf, p.cls, cur, p.frame_w, p.frame_h)
+            )
+            prev = p
+    return out
+
+
+def off_mask(tracks: dict[int, list[TrackPoint]], profile_name: str) -> dict[int, list[TrackPoint]]:
+    """*tracks* without the boxes that run into the profile's ego masks: on
+    2025-05-24 GX-1399 the cockpit camera's own screen came out as a
+    motorcycle 0.9 wide ending at the bottom mask, and the gloves at the
+    side masks as people, and the crop swung to them. A rider passing at
+    the frame's side is followed once clear of it."""
+    top, left, right = _mask_edges(profile_name)
+    if top is None and left is None and right is None:
+        return tracks
+
+    def ours(p: TrackPoint) -> bool:
+        x1, _y1, x2, y2 = _norm(p)
+        return (
+            (top is not None and y2 >= top - MASK_TOUCH)
+            or (left is not None and x1 <= left + MASK_TOUCH)
+            or (right is not None and x2 >= right - MASK_TOUCH)
+        )
+
+    out = {}
+    for tid, points in tracks.items():
+        kept = [p for p in points if not ours(p)]
+        if kept:
+            out[tid] = kept
+    return out
+
+
 def merge(
     whole: list[tuple[float, list[TrackPoint]]], band: list[tuple[float, list[TrackPoint]]]
 ) -> dict[int, list[TrackPoint]]:
@@ -185,8 +258,10 @@ def detect_window(
                 x0, y0 = int(BAND[0] * fw), int(BAND[1] * fh)
                 crop = np.ascontiguousarray(frame[y0 : int(BAND[3] * fh), x0 : int(BAND[2] * fw)])
                 points = tracker.detect(crop, imgsz=BAND_IMGSZ)
+                bottom = crop.shape[0]
                 band.append((t, [
-                    _scaled(p, t, 1.0, fw, fh, x0, y0) for p in points if p.cls in (PERSON, MOTORCYCLE)
+                    _scaled(p, t, 1.0, fw, fh, x0, y0) for p in points
+                    if p.cls in (PERSON, MOTORCYCLE) and p.y2 < bottom * (1.0 - MASK_TOUCH)  # not cut off by the band
                 ]))
             tracker.reset()
         return merge(whole, band)
@@ -276,8 +351,8 @@ def window_tracks(
     (``keep_event_ids``), else the scan's *stored* ones."""
     fresh = detect_window(recording, window, rotation, profile_name)
     if fresh is None:
-        return stored
-    fresh = keep_event_ids(fresh, stored, window)
+        return off_mask(stored, profile_name)
+    fresh = off_mask(split_jumps(keep_event_ids(fresh, stored, window)), profile_name)
     found = sum(len(points) for points in fresh.values())
     kept = sum(1 for points in stored.values() for p in points if window.t_start <= p.t <= window.t_end)
     print(f"  {recording.recording_id}@{window.t_start:.0f}s: {found} rider box(es) found again (scan kept {kept})")
