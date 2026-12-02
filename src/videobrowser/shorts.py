@@ -289,6 +289,8 @@ class DayData:
     picture_db: Path | None = None
     picture_model: str | None = None
     with_pictures: set = field(default_factory=set)
+    # recording id -> its start set by hand (``ScanDB.sync_overrides``).
+    sync_overrides: dict = field(default_factory=dict)
 
     def pictures_between(self, rid: str, t0: float, t1: float) -> list[tuple]:
         """(t, vector bytes, looks JSON) the scan stored for *rid* in *t0*..*t1*."""
@@ -392,6 +394,8 @@ def load_days(db: ScanDB, out_dir: Path) -> dict[str, DayData]:
     for rid, day in owner.items():
         if rid not in with_rows:
             day.clips.extend(_clips_from_folder(out_dir, rid, day.date_label))
+    for label, day in days.items():
+        day.sync_overrides = db.sync_overrides(label)
     return days
 
 
@@ -1697,11 +1701,12 @@ def _source_for(segment: Segment, clips: list[ClipRow]) -> tuple[Path, float, fl
 _probe_once = lru_cache(maxsize=None)(probe)
 
 
-def _from_source(day: DayData, segment: Segment, dest: Path) -> Path:
-    """9:16 cut straight from the GoPro files (no HUD), looking into corners."""
+def _from_source(day: DayData, segment: Segment, dest: Path, types: list[str] | None = None) -> Path:
+    """9:16 cut straight from the GoPro files (no HUD), looking into corners.
+    *types*: the moment's theme, for ``vertical.framing``."""
     from videobrowser.gopro import Chapter, Recording
     from videobrowser.riders import TrackPoint
-    from videobrowser.vertical import export_vertical, focus_samples
+    from videobrowser.vertical import export_vertical, focus_samples, framing, rider_share
 
     clock = day.clocks[segment.recording_id]
     recording = Recording(segment.recording_id, "", segment.recording_id)
@@ -1711,7 +1716,7 @@ def _from_source(day: DayData, segment: Segment, dest: Path) -> Path:
             Chapter(ref.path, "", i, segment.recording_id, ref.duration, ref.offset, info)
         )
     end = min(segment.t_end, clock.duration)
-    window = ClipWindow(segment.t_start, end, segment.recording_id, [], 0.0, [])
+    window = ClipWindow(segment.t_start, end, segment.recording_id, list(types or []), 0.0, [])
     _speeds, turns = _day_gps(day, segment.recording_id)
     if not day.riding.get(segment.recording_id):
         turns = []  # a helmet camera already looks into the corner (see exports)
@@ -1723,8 +1728,15 @@ def _from_source(day: DayData, segment: Segment, dest: Path) -> Path:
         if segment.t_start <= t <= end:
             point = TrackPoint(t, x1, y1, x2, y2, 1.0, 0, int(track_id), int(w), int(h))
             tracks.setdefault(point.track_id, []).append(point)
+    from videobrowser.redetect import window_tracks
+
+    rotation = day.rotations[segment.recording_id]
+    profile = day.profiles.get(segment.recording_id, "")
+    tracks = window_tracks(recording, window, rotation, profile, tracks)
+    riders = focus_samples(window, tracks, [], day.facing(segment.recording_id))
+    layout, fallback = framing(window, profile, rider_share(window, riders))
     focus = focus_samples(window, tracks, turns, day.facing(segment.recording_id))
-    return export_vertical(recording, window, dest, day.rotations[segment.recording_id], focus)
+    return export_vertical(recording, window, dest, rotation, focus, fallback_cx=fallback, layout=layout)
 
 
 def collect_short(
@@ -1736,6 +1748,7 @@ def collect_short(
     starts: dict[str, float] | None = None,
     finished: bool = False,
     path_map: list[tuple[str, str]] | None = None,
+    recordings: dict[str, str] | None = None,
 ) -> Path | None:
     """Folder with the source clips of *plan*, in order, for editing by hand.
 
@@ -1744,14 +1757,15 @@ def collect_short(
     is cut from the GoPro files, *jobs* of those cuts at a time. ``klip.txt``
     lists each file with the part the plan would use. *names*, when given,
     gets each moment's file names by its index in ``plan.moments``, and
-    *starts* each file's first frame on the day's clock. *finished*: also
+    *starts* each file's first frame on the day's clock, and *recordings*
+    the recording each file shows. *finished*: also
     write the short as one .mp4 and a Final Cut timeline (``cuts.py``),
     *path_map* rewriting the original files' paths in the latter.
     """
     dest.mkdir(parents=True, exist_ok=True)
     lines = [f"{plan.name}: {len(plan.moments)} moments, {plan.duration:.0f} s", ""]
     copied: dict[Path, str] = {}
-    cuts: list[tuple[Segment, str]] = []
+    cuts: list[tuple[Segment, str, list[str]]] = []
     pieces: list[tuple[str, float, float]] = []  # file name, start in it, seconds
     sources: list[tuple[Segment, float, float, str]] = []  # recording span of each piece
     for i, moment in enumerate(plan.moments, start=1):
@@ -1763,7 +1777,9 @@ def collect_short(
             try:
                 if found is None:
                     name = f"{stem}.mp4"
-                    cuts.append((segment, name))
+                    # The moment's theme frames its own camera (a corner on a
+                    # low camera: ``vertical.framing``), not an extra angle.
+                    cuts.append((segment, name, [moment.theme] if j == 0 else []))
                     use = "whole file"
                     file_t0 = segment.t_start
                     start, duration = 0.0, segment.duration
@@ -1783,15 +1799,17 @@ def collect_short(
                 names.setdefault(i - 1, []).append(name)
             if starts is not None:
                 starts[name] = day.offset(segment.recording_id) + file_t0
+            if recordings is not None:
+                recordings[name] = segment.recording_id
             why = f"; {', '.join(moment.why)}" if moment.why else ""
             lines.append(f"{name}  ({moment.label}, {_clock_label(moment.utc_start)}, use {use}{why})")
     if len(lines) == 2:
         return None
 
-    def cut(item: tuple[Segment, str]) -> None:
-        segment, name = item
+    def cut(item: tuple[Segment, str, list[str]]) -> None:
+        segment, name, types = item
         try:
-            _from_source(day, segment, dest / name)
+            _from_source(day, segment, dest / name, types)
         except Exception as exc:
             raise RuntimeError(f"{segment.recording_id}@{segment.t_start:.0f}s: {exc}") from exc
 
@@ -2034,7 +2052,10 @@ def build_shorts(
         if upside_down_spans:
             turn_upside_down(day, upside_down_spans)
         place_without_gps(day, track)
-        align(list(day.clocks.values()), racebox_offset=rb_offset, use_audio=audio_sync)
+        align(
+            list(day.clocks.values()), racebox_offset=rb_offset, use_audio=audio_sync,
+            overrides=day.sync_overrides,
+        )
         left_out: list[Moment] = []
         moments = day_moments(
             day, crashes=crashes, min_speed=min_speed, max_vehicle_share=max_vehicle_share,
@@ -2098,10 +2119,11 @@ def build_shorts(
                 shutil.rmtree(partial, ignore_errors=True)
                 names: dict[int, list[str]] = {}
                 starts: dict[str, float] = {}
+                shows: dict[str, str] = {}
                 try:
                     path = collect_short(
                         plan, day, partial, jobs=jobs, names=names, starts=starts,
-                        finished=finished, path_map=path_map,
+                        finished=finished, path_map=path_map, recordings=shows,
                     )
                 except Exception as exc:
                     print(f"  [short {n} of {len(plans)}] {plan.name} failed: {exc}")
@@ -2121,7 +2143,7 @@ def build_shorts(
                 written[plan.name] = final
                 for idx, files in names.items():
                     moment_files.setdefault(id(plan.moments[idx]), []).extend(
-                        ("short", final / name, starts.get(name)) for name in files
+                        ("short", final / name, starts.get(name), shows.get(name)) for name in files
                     )
                 print(f"  [short {n} of {len(plans)}] wrote {final.relative_to(out_dir)}/ ({plan.duration:.0f}s)")
             # Shorts this plan no longer produces (fewer moments than last

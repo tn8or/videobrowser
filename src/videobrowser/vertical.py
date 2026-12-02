@@ -88,6 +88,18 @@ TURN_RIDER_GAP_S = 0.3
 # time (lean, sun, a rider behind another), and a crop that swings off and
 # back reads as panning past them.
 RIDER_HOLD_S = 3.0
+# Cameras low beside the bike. In a corner their 9:16 slice shows a boot and
+# asphalt (2026-07-31 GX-0005 @ 1015 s); the knee, which is the picture,
+# sits above the frame on GX-0005. Where the profile knows where a knee
+# meets the tarmac (``puck_roi``) a kneepuck crop centres there; any other
+# corner with no rider in view keeps the whole width (``framing``).
+LOW_PROFILES = frozenset({"ground", "side", "side_left"})
+CORNER_TYPES = frozenset({"corner", "kneepuck"})
+# A rider in this share of such a window is the picture: follow them.
+FOLLOW_SHARE = 0.4
+# The "wide" layout's background: the same picture, blurred and darkened.
+WIDE_BLUR = 30
+WIDE_DIM = -0.15
 # Vertical output bitrate (the landscape exports use 60M for full-res frames).
 _BITRATE = "20M"
 
@@ -219,6 +231,33 @@ def focus_samples(
     return samples
 
 
+def rider_share(window: ClipWindow, riders: list[FocusSample], fps: float = 5.0) -> float:
+    """Share of *window*'s analysed frames (*fps*, the scan's rate) with a rider sample."""
+    frames = max(1.0, (window.t_end - window.t_start) * fps)
+    return min(1.0, len({round(s.t, 2) for s in riders}) / frames)
+
+
+def framing(window: ClipWindow, profile_name: str, riders_seen: float) -> tuple[str, float]:
+    """(layout, fallback crop centre) for *window*: "follow" (the 9:16 crop
+    that follows riders) or "wide" (the whole width over a blurred copy).
+
+    A corner or kneepuck on a low camera beside the bike: with a rider in
+    view for ``FOLLOW_SHARE`` of the window (*riders_seen*, ``rider_share``)
+    the crop follows the rider; a kneepuck centres on where the
+    profile sees the knee touch down; otherwise the whole width, since a
+    9:16 slice of a low side camera is boot and asphalt.
+    """
+    from videobrowser.profiles import PROFILES
+
+    if profile_name not in LOW_PROFILES or not CORNER_TYPES & set(window.types) or riders_seen >= FOLLOW_SHARE:
+        return "follow", 0.5
+    profile = PROFILES.get(profile_name)
+    roi = profile.puck_roi if profile is not None else None
+    if "kneepuck" in window.types and roi is not None:
+        return "follow", roi.x + 0.5 * roi.w
+    return "wide", 0.5
+
+
 def crop_size(src_w: int, src_h: int) -> tuple[int, int]:
     """Largest even-sized 9:16 crop that fits in a *src_w* x *src_h* frame."""
     target = OUT_W / OUT_H
@@ -320,19 +359,32 @@ def _render(
     overlay_factory: Optional[Callable[[], Any]],
     rotation: int,
     work: Path,
+    layout: str = "follow",
 ) -> None:
-    cmds = work / "crop.cmd"
-    cmds.write_text(sendcmd_script(offsets, src.fps))
     crop_y = max(0, (src.height - crop_h) // 2)
     crop_y -= crop_y % 2
     chain = [src.rotation_vf] if src.rotation_vf else []
-    chain += [
-        f"sendcmd=f='{_filter_path(cmds)}'",
-        f"crop@vc={crop_w}:{crop_h}:{int(offsets[0])}:{crop_y}",
-        f"scale={OUT_W}:{OUT_H}:flags=lanczos",
-        "setsar=1",
-    ]
-    graph = "[0:v]" + ",".join(chain)
+    if layout == "wide":
+        # The whole width in the middle, over the same picture filling the
+        # frame, blurred and darker.
+        x0 = max(0, (src.width - crop_w) // 2)
+        graph = (
+            "[0:v]" + ",".join([*chain, "split=2[wa][wb]"]) + ";"
+            f"[wa]crop={crop_w}:{crop_h}:{x0 - x0 % 2}:{crop_y},scale={OUT_W}:{OUT_H},"
+            f"boxblur={WIDE_BLUR}:2,eq=brightness={WIDE_DIM},setsar=1[wbg];"
+            f"[wb]scale={OUT_W}:-2:flags=lanczos,setsar=1[wfg];"
+            "[wbg][wfg]overlay=0:(H-h)/2"
+        )
+    else:
+        cmds = work / "crop.cmd"
+        cmds.write_text(sendcmd_script(offsets, src.fps))
+        chain += [
+            f"sendcmd=f='{_filter_path(cmds)}'",
+            f"crop@vc={crop_w}:{crop_h}:{int(offsets[0])}:{crop_y}",
+            f"scale={OUT_W}:{OUT_H}:flags=lanczos",
+            "setsar=1",
+        ]
+        graph = "[0:v]" + ",".join(chain)
     overlay_args: list[str] = []
     if overlay_factory is not None:
         graph += "[bg];[bg][1:v]overlay=0:0:format=auto[vout]"
@@ -441,8 +493,10 @@ def export_vertical(
     samples: list[FocusSample],
     fallback_cx: float = 0.5,
     overlay_factory: Optional[Callable[[int, int, float], Any]] = None,
+    layout: str = "follow",
 ) -> Path:
-    """Write a 1080x1920 follow-cam copy of *window* to *dest*.
+    """Write a 1080x1920 follow-cam copy of *window* to *dest*; *layout*
+    "wide" shows the whole width instead (``framing``).
 
     *overlay_factory(width, height, fps)* returns an object with
     ``frame_for(idx) -> bytes | None`` (BGRA frames), or None for no overlay.
@@ -497,5 +551,5 @@ def export_vertical(
                 # Sources are stateful, so each encode attempt gets a fresh one.
                 return pending.pop() if pending else overlay_factory(OUT_W, OUT_H, fps)
 
-        _render(src, dest, offsets, crop_w, crop_h, n_frames, factory, enc_rotation, work)
+        _render(src, dest, offsets, crop_w, crop_h, n_frames, factory, enc_rotation, work, layout)
     return dest

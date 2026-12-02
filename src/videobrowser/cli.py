@@ -256,7 +256,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--set",
         action="append",
         default=[],
-        metavar="CAMERA=front|rear",
+        metavar="CAMERA=front|rear|side",
         help="Fix the facing by hand for every recording whose id contains CAMERA, e.g. GX=front "
         "(repeatable; kept for later scans)",
     )
@@ -287,6 +287,11 @@ def build_parser() -> argparse.ArgumentParser:
     profiles_p.add_argument(
         "--set", action="append", default=[], metavar="RECORDING=PROFILE",
         help="Add a map entry by hand, e.g. trackday_GX-1434=cockpit@0 (repeatable)",
+    )
+    profiles_p.add_argument(
+        "--write-roles", action="store_true",
+        help="Make the cameras your \"wrong camera\" tags single out side cameras (not front): "
+        "no extra angles, no corner moments (scan.sqlite is backed up first)",
     )
 
     proxies_p = sub.add_parser(
@@ -463,6 +468,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rate.add_argument("--no-browser", action="store_true", help="Don't open the browser")
 
+    nudge_p = sub.add_parser(
+        "sync-nudge",
+        help="Move a recording's start on the day's clock by hand; the next shorts run uses it",
+    )
+    nudge_p.add_argument("day", help="Date label, e.g. 2026-07-31")
+    nudge_p.add_argument("recording", help="Recording id, e.g. inputclips_GX-0005")
+    nudge_p.add_argument(
+        "seconds", type=float, nargs="?", default=0.0,
+        help="Seconds later (negative: earlier) than its current start",
+    )
+    nudge_p.add_argument("-o", "--out", type=Path, required=True, help="Scan output directory")
+    nudge_p.add_argument(
+        "--to", metavar="RECORDING", default=None,
+        help="Keep it this far from that recording's start, should its sync change",
+    )
+    nudge_p.add_argument("--clear", action="store_true", help="Forget the hand-set start: back to the automatic sync")
+
     vote = sub.add_parser("vote", help="Vote on the moment a cut file belongs to")
     vote.add_argument("path", type=Path, help="A short piece, vertical or landscape clip")
     vote.add_argument("vote", choices=("up", "down", "clear"))
@@ -569,8 +591,8 @@ def facing_cmd(args: argparse.Namespace) -> int:
     overrides = []
     for item in args.set:
         camera, _, way = item.partition("=")
-        if not camera or way not in ("front", "rear"):
-            print(f"--set wants CAMERA=front or CAMERA=rear, got {item!r}", file=sys.stderr)
+        if not camera or way not in ("front", "rear", "side"):
+            print(f"--set wants CAMERA=front, CAMERA=rear or CAMERA=side, got {item!r}", file=sys.stderr)
             return 2
         overrides.append((camera, way))
     db = ScanDB.open(out / "scan.sqlite")
@@ -664,6 +686,36 @@ def profiles_cmd(args: argparse.Namespace) -> int:
             print(f"--set wants RECORDING=PROFILE, got {item!r}", file=sys.stderr)
             return 1
         extra[rid] = prof
+    from videobrowser.profile_check import SIDE_MIN_WRONG, side_cameras
+    from videobrowser.ratings import RatingsDB
+
+    ratings = RatingsDB.open()
+    db = ScanDB.open(out / "scan.sqlite")
+    try:
+        sides = side_cameras(db, ratings)
+        if sides:
+            print(f"side cameras by your \"wrong camera\" tags (at least {SIDE_MIN_WRONG}, half the votes or more):")
+            for r in sides:
+                print(f"  {r['date_label']}  {r['recording_id']} ({r['profile']}): {r['facing']} -> side, "
+                      f"wrong camera on {r['wrong']} of {r['voted']} voted moment(s)")
+        else:
+            print("side cameras by your \"wrong camera\" tags: none to change")
+        if args.write_roles and sides:
+            import shutil
+            from datetime import datetime
+
+            backup = out / "backups" / f"scan-before-roles-{datetime.now():%Y-%m-%d-%H%M%S}.sqlite"
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            db.conn.commit()
+            shutil.copy2(out / "scan.sqlite", backup)
+            for r in sides:
+                # By its whole id, so a rescan keeps it (``facing``'s hand-set roles).
+                db.set_facing_override(r["recording_id"], "side")
+                db.set_facing(r["recording_id"], "side")
+            print(f"wrote {len(sides)} role(s); backup: {backup}; run shorts again to use them")
+    finally:
+        db.close()
+        ratings.close()
     if args.write_map:
         data = camera_map(mismatches, extra)
         args.write_map.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -1232,6 +1284,26 @@ def ratings_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+def sync_nudge_cmd(args: argparse.Namespace) -> int:
+    from videobrowser.sync_nudge import clear, nudge
+
+    if args.clear:
+        found = clear(args.out, args.day, args.recording)
+        print(f"sync-nudge: {args.recording} on {args.day} " + ("back to the automatic sync" if found else "was not set by hand"))
+        return 0
+    try:
+        done = nudge(args.out, args.day, args.recording, args.seconds, relative_to=args.to)
+    except KeyError as exc:
+        print(f"sync-nudge: {exc.args[0]}")
+        return 1
+    rel = f", {done['relative_s']:+.3f} s from {done['relative_to']}" if done["relative_to"] else ""
+    print(
+        f"sync-nudge: {args.recording} on {args.day} starts {done['after'] - done['before']:+.3f} s "
+        f"from before (UTC {done['after']:.3f}{rel}); run shorts again to cut with it"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1267,6 +1339,8 @@ def main(argv: list[str] | None = None) -> int:
         return rate_cmd(args)
     if args.cmd == "vote":
         return vote_cmd(args)
+    if args.cmd == "sync-nudge":
+        return sync_nudge_cmd(args)
     if args.cmd == "ratings":
         return ratings_cmd(args)
     if args.cmd == "train":

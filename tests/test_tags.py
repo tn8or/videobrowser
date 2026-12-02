@@ -117,3 +117,17 @@ def test_tag_round_asks_where_each_tag_is_least_sure_rarest_tag_first():
     assert {m["ask"] for m in picked} == {"great", "bad picture"}
     assert all(0.0 <= m["ask_p"] <= 1.0 for m in picked) and "nopic" not in {m["key"] for m in picked}
     assert tags.tag_round(candidates, feats[:2], labels[:2]) == []  # too few to ask about any tag
+
+
+def test_fit_tags_trains_each_selection_like_fit_tag():
+    import numpy as np
+
+    from videobrowser.tags import fit_tag, fit_tags
+
+    rng = np.random.default_rng(3)
+    x = rng.standard_normal((120, 300)) / 20 + 0.1
+    y = (x[:, 1] > 0.1).astype(float)
+    trains = [np.arange(0, 90), np.arange(30, 120), np.arange(120)]
+    for t, model in zip(trains, fit_tags(x, y, trains)):
+        alone = fit_tag(x[t], y[t])
+        assert np.allclose(alone.predict(x), model.predict(x), atol=1e-9)

@@ -173,6 +173,17 @@ def _fit(
     diff = pairs.xa - pairs.xb if pairs is not None and len(pairs.t) else None
     total = w.sum() + (pairs.w.sum() if diff is not None else 0.0)
     lr = 0.5
+    if diff is None and d > n:
+        # Wider than tall (a picture vector per moment): starting from zero,
+        # every step keeps coef = x.T @ a, so the same steps run on the n x n
+        # Gram matrix instead, the same result for a fraction of the work.
+        gram = x @ x.T
+        a = np.zeros(n)
+        for _ in range(STEPS):
+            err = (_sigmoid(gram @ a + bias) - y) * w
+            a -= lr * (err + l2 * a) / total
+            bias -= lr * err.sum() / total
+        return x.T @ a, bias
     for _ in range(STEPS):
         p = _sigmoid(x @ coef + bias)
         err = (p - y) * w
@@ -515,16 +526,22 @@ def cross_validate(
         tests = [order[k::folds] for k in range(folds)]
     preds = np.full(n, np.nan)
     right = judged = 0
-    for test in tests:
+    def fold_model(test: np.ndarray):
         train = np.setdiff1d(np.arange(n), test)
         if len(set(y[train].tolist())) < 2:
-            continue
+            return None
         held = {days[i] for i in test} if by_day else set()
-        model = fit(
+        return fit(
             [feats[i] for i in train], y[train], w[train],
             [c for c in pairs if not held & set(c.days)] if by_day else pairs,
             [tags[i] for i in train] if tags is not None else None,
         )
+
+    models = [fold_model(test) for test in tests]
+    for test, model in zip(tests, models):
+        if model is None:
+            continue
+        held = {days[i] for i in test} if by_day else set()
         preds[test] = [model.predict(feats[i]) for i in test]
         for c in pairs:
             if by_day and c.result and set(c.days) <= held:

@@ -92,3 +92,65 @@ def camera_map(mismatches: list[Mismatch], extra: dict[str, str] | None = None) 
     """A ``--map`` file (``profiles.CameraMap``) giving each mismatch the
     profile the pictures suggest, plus *extra* entries."""
     return {"recordings": {**{m.recording_id: m.suggest for m in mismatches}, **(extra or {})}}
+
+
+# --- camera roles from the rating tags ------------------------------------
+
+# A recording is a low side camera, not a front one, when Tommy tagged at
+# least this many of its moments "wrong camera" ...
+SIDE_MIN_WRONG = 2
+# ... and at least this share of the moments he voted on there.
+SIDE_WRONG_SHARE = 0.5
+# The picture model was tried for this too (asphalt filling the view against
+# the track ahead, the boot and fairing against the road ahead): over all
+# recordings it put most low cameras, the good ones included, above 0.8 for
+# "asphalt", and the two that were tagged wrong below the rest only on a
+# prompt that does not say what it measures. So the tags decide.
+
+
+def wrong_camera_counts(ratings) -> dict[str, tuple[int, int]]:
+    """recording id -> (moments tagged "wrong camera", moments voted on),
+    counting only votes cast on the moment itself (``RatingsDB.tagged``)."""
+    from videobrowser.ratings import WRONG_CAMERA
+
+    rows = ratings.conn.execute(
+        """
+        SELECT c.recording_id, v.tags FROM clips c
+        JOIN (
+            SELECT clip_key, tags, inherited_from, ROW_NUMBER() OVER (
+                PARTITION BY clip_key ORDER BY voted_at DESC, id DESC
+            ) AS n FROM votes
+        ) v ON v.clip_key = c.clip_key AND v.n = 1
+        WHERE v.inherited_from IS NULL
+        """
+    ).fetchall()
+    out: dict[str, list[int]] = {}
+    for rid, tags in rows:
+        count = out.setdefault(rid, [0, 0])
+        count[1] += 1
+        if WRONG_CAMERA in json.loads(tags or "[]"):
+            count[0] += 1
+    return {rid: (w, n) for rid, (w, n) in out.items()}
+
+
+def side_cameras(db, ratings) -> list[dict]:
+    """Recordings the "wrong camera" tags say are low side cameras, with
+    their current role (``facing``) and the counts; those already "side"
+    are left out."""
+    from videobrowser.themes import facing
+
+    counts = wrong_camera_counts(ratings)
+    out = []
+    for meta in db.recording_metas():
+        rid = meta["recording_id"]
+        wrong, voted = counts.get(rid, (0, 0))
+        if wrong < SIDE_MIN_WRONG or wrong < SIDE_WRONG_SHARE * voted:
+            continue
+        now = (meta["facing"] if "facing" in meta.keys() else None) or facing(meta["profile"])
+        if now == "side":
+            continue
+        out.append({
+            "recording_id": rid, "date_label": meta["date_label"], "profile": meta["profile"],
+            "facing": now, "wrong": wrong, "voted": voted,
+        })
+    return out

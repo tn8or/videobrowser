@@ -96,6 +96,21 @@ CREATE TABLE IF NOT EXISTS facing_overrides (
     facing TEXT NOT NULL
 );
 
+-- A recording's start on the day's clock, set by hand (``sync-nudge`` or
+-- the rating page's nudge buttons): used instead of the automatic sync.
+-- With relative_to, the start is that recording's start plus relative_s,
+-- so the pair stays together if the other camera's sync changes;
+-- start_utc is used when relative_to is not on the day.
+CREATE TABLE IF NOT EXISTS sync_overrides (
+    date_label TEXT NOT NULL,
+    recording_id TEXT NOT NULL,
+    start_utc REAL NOT NULL,
+    relative_to TEXT,
+    relative_s REAL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (date_label, recording_id)
+);
+
 CREATE TABLE IF NOT EXISTS tracks (
     recording_id TEXT PRIMARY KEY,
     points TEXT NOT NULL
@@ -276,6 +291,45 @@ class ScanDB:
             "UPDATE recording_meta SET facing = ? WHERE recording_id = ?", (facing, recording_id)
         )
         self.conn.commit()
+
+    def set_sync_override(
+        self,
+        date_label: str,
+        recording_id: str,
+        start_utc: float,
+        relative_to: str | None = None,
+        relative_s: float | None = None,
+    ) -> None:
+        self.conn.execute(
+            "INSERT INTO sync_overrides(date_label, recording_id, start_utc, relative_to, relative_s, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(date_label, recording_id) DO UPDATE SET "
+            "start_utc = excluded.start_utc, relative_to = excluded.relative_to, "
+            "relative_s = excluded.relative_s, updated_at = excluded.updated_at",
+            (
+                date_label, recording_id, float(start_utc), relative_to,
+                None if relative_s is None else float(relative_s),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        self.conn.commit()
+
+    def clear_sync_override(self, date_label: str, recording_id: str) -> bool:
+        cur = self.conn.execute(
+            "DELETE FROM sync_overrides WHERE date_label = ? AND recording_id = ?", (date_label, recording_id)
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def sync_overrides(self, date_label: str) -> dict[str, dict]:
+        """recording id -> {start_utc, relative_to, relative_s} set by hand for the day."""
+        return {
+            row["recording_id"]: {
+                "start_utc": row["start_utc"], "relative_to": row["relative_to"], "relative_s": row["relative_s"],
+            }
+            for row in self.conn.execute(
+                "SELECT * FROM sync_overrides WHERE date_label = ?", (date_label,)
+            )
+        }
 
     def save_tracks(self, recording_id: str, points: list) -> None:
         """*points*: ``TrackPoint``-like objects (track_id, t, box, frame size)."""

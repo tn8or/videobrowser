@@ -108,6 +108,41 @@ def fit_tag(x: np.ndarray, y: np.ndarray) -> TagModel:
     return TagModel(mean, scale, coef, bias)
 
 
+def fit_tags(x: np.ndarray, y: np.ndarray, trains: list[np.ndarray]) -> list[TagModel]:
+    """``fit_tag(x[t], y[t])`` for each row selection *t* of *trains*, all
+    trained at once: the same gradient steps as ``learn._fit``'s Gram form,
+    with each fit's rows outside *t* weighted 0 (they never move). One
+    batched product per step instead of one small fit after another, which
+    is what made re-weighing between rating rounds slow."""
+    from videobrowser.learn import STEPS, _sigmoid
+
+    k, n = len(trains), len(y)
+    means = np.stack([x[t].mean(axis=0) for t in trains])
+    scales = np.array([float((x[t] - means[j]).std()) or 1.0 for j, t in enumerate(trains)])
+    proj = means @ x.T  # k x n: mean_j . x_i
+    grams = (
+        (x @ x.T)[None]
+        - proj[:, :, None]
+        - proj[:, None, :]
+        + (means * means).sum(axis=1)[:, None, None]
+    ) / (scales**2)[:, None, None]
+    w = np.zeros((k, n))
+    for j, t in enumerate(trains):
+        w[j, t] = 1.0
+    total = w.sum(axis=1)
+    a = np.zeros((k, n))
+    bias = np.zeros(k)
+    lr = 0.5
+    for _ in range(STEPS):
+        err = (_sigmoid(np.matmul(grams, a[:, :, None])[:, :, 0] + bias[:, None]) - y[None, :]) * w
+        a -= lr * (err + L2 * a) / total[:, None]
+        bias -= lr * err.sum(axis=1) / total
+    return [
+        TagModel(means[j], float(scales[j]), ((x - means[j]) / scales[j]).T @ a[j], float(bias[j]))
+        for j in range(k)
+    ]
+
+
 def _labelled(
     feats: list[dict], tags: list[set], tag: str, model: str | None = None
 ) -> tuple[list[int], np.ndarray]:
@@ -198,19 +233,19 @@ def build(
         lab_days = [days[i] for i in idx]
         pred = np.full(len(y), np.nan)
         folds = _day_folds(lab_days, FOLDS) if len(set(lab_days)) >= 2 else []
-        fold_models: dict[int, TagModel] = {}
-        for k, test in enumerate(folds):
-            train = np.setdiff1d(np.arange(len(y)), test)
-            if len(set(y[train].tolist())) < 2:
-                continue
-            fold_models[k] = fit_tag(x[train], y[train])
-            pred[test] = fold_models[k].predict(x[test])
+        trains = {k: np.setdiff1d(np.arange(len(y)), test) for k, test in enumerate(folds)}
+        trains = {k: t for k, t in trains.items() if len(set(y[t].tolist())) >= 2}
+        # Every fold's model and the full one, trained together.
+        fitted = fit_tags(x, y, [*trains.values(), np.arange(len(y))])
+        fold_models: dict[int, TagModel] = dict(zip(trains, fitted))
+        for k, model in fold_models.items():
+            pred[folds[k]] = model.predict(x[folds[k]])
         ok = ~np.isnan(pred)
         auc = _auc(y[ok], pred[ok]) if ok.any() else None
         entry["auc"] = None if auc is None else round(auc, 3)
         if auc is None or auc < MIN_AUC:
             continue
-        full = fit_tag(x, y)
+        full = fitted[-1]
         result.models[tag] = full
         if not with_out_of_day:
             continue
