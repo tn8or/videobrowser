@@ -327,6 +327,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Don't give the rated moments without a picture theirs (ratings database)",
     )
 
+    laps_p = sub.add_parser(
+        "laps",
+        help="Laps from the picture alone (no GPS needed): track per day, lap times, sectors or corners, "
+        "the day's best lap and overtakes per lap",
+    )
+    laps_p.add_argument("-o", "--out", type=Path, required=True, help="Scan output directory")
+    laps_p.add_argument(
+        "--date", action="append", default=[], metavar="YYYY-MM-DD", help="Only report and cut this day (repeatable)"
+    )
+    laps_p.add_argument(
+        "--sessions-dir",
+        type=Path,
+        default=None,
+        help="RaceBox .vbo sessions: track names and the finish line (default: <out>/sessions)",
+    )
+    laps_p.add_argument(
+        "--no-gps",
+        action="store_true",
+        help="Don't read GoPro GPS for the finish line and corners (laps then run from a lap mark of their own)",
+    )
+    laps_p.add_argument("--cut", action="store_true", help="Cut each day's best lap from every camera to <out>/best_laps")
+
     shorts = sub.add_parser(
         "shorts",
         help="Build per-day vertical shorts (mixed action + themes) from a finished scan",
@@ -773,6 +795,35 @@ def copies_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+def laps_cmd(args: argparse.Namespace) -> int:
+    from videobrowser import laps
+
+    out = args.out.expanduser().resolve()
+    if not (out / "scan.sqlite").exists():
+        print(f"no scan.sqlite in {out}", file=sys.stderr)
+        return 1
+    db = ScanDB.open(out / "scan.sqlite")
+    try:
+        tracks, results = laps.analyse(db, (args.sessions_dir or (out / "sessions")).expanduser(), gps=not args.no_gps)
+        if args.date:
+            results = [r for r in results if r.day in args.date]
+        report = laps.report(tracks, results)
+        (out / "laps.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
+        for day in report["days"]:
+            best = day.get("best_lap")
+            counted = sum(lap["counted"] for r in day["recordings"] for lap in r["laps"])
+            text = f"{day['day']} {day['track']}: {counted} lap(s) counted"
+            if best:
+                text += f", best {laps.lap_time_text(best['time'])} ({len(best['cameras'])} camera(s))"
+            print(text)
+        print(f"laps: {out / 'laps.json'}")
+        if args.cut:
+            laps.cut_best_laps(db, results, out / "best_laps")
+    finally:
+        db.close()
+    return 0
+
+
 def pictures_cmd(args: argparse.Namespace) -> int:
     from videobrowser.exports import recording_from_meta
     from videobrowser.pictures import DEFAULT_MODEL, embed_recording, load_model
@@ -1202,6 +1253,8 @@ def main(argv: list[str] | None = None) -> int:
         return copies_cmd(args)
     if args.cmd == "pictures":
         return pictures_cmd(args)
+    if args.cmd == "laps":
+        return laps_cmd(args)
     if args.cmd in ("horizontals", "verticals"):
         return exports_cmd(args)
     if args.cmd == "racebox-login":
