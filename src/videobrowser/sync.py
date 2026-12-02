@@ -286,12 +286,50 @@ def align(
     clocks: list[CameraClock],
     racebox_offset=None,
     use_audio: bool = True,
+    overrides: dict[str, dict] | None = None,
 ) -> None:
     """Refine ``start_utc`` of every clock in place.
 
     *racebox_offset(clock) -> float | None* lays one camera on the RaceBox
     log (absolute time); without it cameras are aligned to each other only.
+    *overrides*: recording id -> a start set by hand (``ScanDB.sync_overrides``),
+    used instead of all of that (``apply_overrides``).
     """
+    manual = {rid for rid in (overrides or {}) if any(c.recording_id == rid for c in clocks)}
+    if manual:
+        # Placed by hand: neither aligned nor anyone's reference.
+        _align([c for c in clocks if c.recording_id not in manual], racebox_offset, use_audio)
+        apply_overrides(clocks, overrides)
+    else:
+        _align(clocks, racebox_offset, use_audio)
+
+
+def apply_overrides(clocks: list[CameraClock], overrides: dict[str, dict] | None) -> None:
+    """Set the hand-placed starts: absolute ones first, then those relative
+    to another camera (which may itself be hand-placed); ``source`` "manual"."""
+    by_id = {c.recording_id: c for c in clocks}
+    overrides = overrides or {}
+    relative = []
+    for rid, o in overrides.items():
+        clock = by_id.get(rid)
+        if clock is None:
+            continue
+        other = by_id.get(o.get("relative_to") or "")
+        if other is not None and other is not clock and o.get("relative_s") is not None:
+            relative.append((clock, other, float(o["relative_s"])))
+        else:
+            clock.start_utc = float(o["start_utc"])
+            clock.source = "manual"
+    for clock, other, rel in relative:
+        if other.start_utc is None:
+            clock.start_utc = float(overrides[clock.recording_id]["start_utc"])
+        else:
+            clock.start_utc = other.start_utc + rel
+        clock.source = "manual"
+        print(f"  sync {clock.recording_id}: set by hand ({rel:+.2f} s from {other.recording_id})")
+
+
+def _align(clocks: list[CameraClock], racebox_offset, use_audio: bool) -> None:
     rb: dict[str, float] = {}
     timed = [clock for clock in clocks if clock.start_utc is not None]
     if racebox_offset is not None:

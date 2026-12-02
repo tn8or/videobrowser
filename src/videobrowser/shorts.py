@@ -289,6 +289,8 @@ class DayData:
     picture_db: Path | None = None
     picture_model: str | None = None
     with_pictures: set = field(default_factory=set)
+    # recording id -> its start set by hand (``ScanDB.sync_overrides``).
+    sync_overrides: dict = field(default_factory=dict)
 
     def pictures_between(self, rid: str, t0: float, t1: float) -> list[tuple]:
         """(t, vector bytes, looks JSON) the scan stored for *rid* in *t0*..*t1*."""
@@ -392,6 +394,8 @@ def load_days(db: ScanDB, out_dir: Path) -> dict[str, DayData]:
     for rid, day in owner.items():
         if rid not in with_rows:
             day.clips.extend(_clips_from_folder(out_dir, rid, day.date_label))
+    for label, day in days.items():
+        day.sync_overrides = db.sync_overrides(label)
     return days
 
 
@@ -1736,6 +1740,7 @@ def collect_short(
     starts: dict[str, float] | None = None,
     finished: bool = False,
     path_map: list[tuple[str, str]] | None = None,
+    recordings: dict[str, str] | None = None,
 ) -> Path | None:
     """Folder with the source clips of *plan*, in order, for editing by hand.
 
@@ -1744,7 +1749,8 @@ def collect_short(
     is cut from the GoPro files, *jobs* of those cuts at a time. ``klip.txt``
     lists each file with the part the plan would use. *names*, when given,
     gets each moment's file names by its index in ``plan.moments``, and
-    *starts* each file's first frame on the day's clock. *finished*: also
+    *starts* each file's first frame on the day's clock, and *recordings*
+    the recording each file shows. *finished*: also
     write the short as one .mp4 and a Final Cut timeline (``cuts.py``),
     *path_map* rewriting the original files' paths in the latter.
     """
@@ -1783,6 +1789,8 @@ def collect_short(
                 names.setdefault(i - 1, []).append(name)
             if starts is not None:
                 starts[name] = day.offset(segment.recording_id) + file_t0
+            if recordings is not None:
+                recordings[name] = segment.recording_id
             why = f"; {', '.join(moment.why)}" if moment.why else ""
             lines.append(f"{name}  ({moment.label}, {_clock_label(moment.utc_start)}, use {use}{why})")
     if len(lines) == 2:
@@ -2034,7 +2042,10 @@ def build_shorts(
         if upside_down_spans:
             turn_upside_down(day, upside_down_spans)
         place_without_gps(day, track)
-        align(list(day.clocks.values()), racebox_offset=rb_offset, use_audio=audio_sync)
+        align(
+            list(day.clocks.values()), racebox_offset=rb_offset, use_audio=audio_sync,
+            overrides=day.sync_overrides,
+        )
         left_out: list[Moment] = []
         moments = day_moments(
             day, crashes=crashes, min_speed=min_speed, max_vehicle_share=max_vehicle_share,
@@ -2098,10 +2109,11 @@ def build_shorts(
                 shutil.rmtree(partial, ignore_errors=True)
                 names: dict[int, list[str]] = {}
                 starts: dict[str, float] = {}
+                shows: dict[str, str] = {}
                 try:
                     path = collect_short(
                         plan, day, partial, jobs=jobs, names=names, starts=starts,
-                        finished=finished, path_map=path_map,
+                        finished=finished, path_map=path_map, recordings=shows,
                     )
                 except Exception as exc:
                     print(f"  [short {n} of {len(plans)}] {plan.name} failed: {exc}")
@@ -2121,7 +2133,7 @@ def build_shorts(
                 written[plan.name] = final
                 for idx, files in names.items():
                     moment_files.setdefault(id(plan.moments[idx]), []).extend(
-                        ("short", final / name, starts.get(name)) for name in files
+                        ("short", final / name, starts.get(name), shows.get(name)) for name in files
                     )
                 print(f"  [short {n} of {len(plans)}] wrote {final.relative_to(out_dir)}/ ({plan.duration:.0f}s)")
             # Shorts this plan no longer produces (fewer moments than last

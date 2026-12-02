@@ -441,6 +441,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rate.add_argument("--no-browser", action="store_true", help="Don't open the browser")
 
+    nudge_p = sub.add_parser(
+        "sync-nudge",
+        help="Move a recording's start on the day's clock by hand; the next shorts run uses it",
+    )
+    nudge_p.add_argument("day", help="Date label, e.g. 2026-07-31")
+    nudge_p.add_argument("recording", help="Recording id, e.g. inputclips_GX-0005")
+    nudge_p.add_argument(
+        "seconds", type=float, nargs="?", default=0.0,
+        help="Seconds later (negative: earlier) than its current start",
+    )
+    nudge_p.add_argument("-o", "--out", type=Path, required=True, help="Scan output directory")
+    nudge_p.add_argument(
+        "--to", metavar="RECORDING", default=None,
+        help="Keep it this far from that recording's start, should its sync change",
+    )
+    nudge_p.add_argument("--clear", action="store_true", help="Forget the hand-set start: back to the automatic sync")
+
     vote = sub.add_parser("vote", help="Vote on the moment a cut file belongs to")
     vote.add_argument("path", type=Path, help="A short piece, vertical or landscape clip")
     vote.add_argument("vote", choices=("up", "down", "clear"))
@@ -1181,6 +1198,26 @@ def ratings_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+def sync_nudge_cmd(args: argparse.Namespace) -> int:
+    from videobrowser.sync_nudge import clear, nudge
+
+    if args.clear:
+        found = clear(args.out, args.day, args.recording)
+        print(f"sync-nudge: {args.recording} on {args.day} " + ("back to the automatic sync" if found else "was not set by hand"))
+        return 0
+    try:
+        done = nudge(args.out, args.day, args.recording, args.seconds, relative_to=args.to)
+    except KeyError as exc:
+        print(f"sync-nudge: {exc.args[0]}")
+        return 1
+    rel = f", {done['relative_s']:+.3f} s from {done['relative_to']}" if done["relative_to"] else ""
+    print(
+        f"sync-nudge: {args.recording} on {args.day} starts {done['after'] - done['before']:+.3f} s "
+        f"from before (UTC {done['after']:.3f}{rel}); run shorts again to cut with it"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1214,6 +1251,8 @@ def main(argv: list[str] | None = None) -> int:
         return rate_cmd(args)
     if args.cmd == "vote":
         return vote_cmd(args)
+    if args.cmd == "sync-nudge":
+        return sync_nudge_cmd(args)
     if args.cmd == "ratings":
         return ratings_cmd(args)
     if args.cmd == "train":

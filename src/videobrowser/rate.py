@@ -112,12 +112,12 @@ def list_moments(
         ) v ON v.clip_key = c.clip_key AND v.n = 1
         """
     ).fetchall()
-    files: dict[str, list[tuple[str, str, float | None]]] = {}
+    files: dict[str, list[tuple[str, str, float | None, str | None]]] = {}
     for f in db.conn.execute(
-        "SELECT clip_key, kind, path, start FROM clip_files WHERE machine_id = ? ORDER BY path",
+        "SELECT clip_key, kind, path, start, recording_id FROM clip_files WHERE machine_id = ? ORDER BY path",
         (db.machine_id,),
     ):
-        files.setdefault(f["clip_key"], []).append((f["kind"], f["path"], f["start"]))
+        files.setdefault(f["clip_key"], []).append((f["kind"], f["path"], f["start"], f["recording_id"]))
     under = under.resolve() if under is not None else None
     tagset = _tagset(db)
     copied = db.copies()
@@ -151,8 +151,11 @@ def list_moments(
                 "explore": any(str(w).startswith("explore:") for w in json.loads(row["why"] or "[]")),
                 "guess": _guess(tagset, row["features"]),
                 "files": [
-                    {"n": i, "kind": kind, "name": Path(path).name, "start": start}
-                    for i, (kind, path, start) in shown
+                    {
+                        "n": i, "kind": kind, "name": Path(path).name, "start": start,
+                        "recording": file_recording(row, Path(path).name, rid),
+                    }
+                    for i, (kind, path, start, rid) in shown
                 ],
             }
         )
@@ -543,6 +546,66 @@ def _distinct(files: list[tuple[int, tuple]]) -> list[tuple[int, tuple]]:
     return out
 
 
+_PIECE = re.compile(r"^\d{2}([a-h])_")
+_EXTRA_ANGLE = re.compile(r"^extra angle: \w+ camera (.+)$")
+
+
+def file_recording(clip, name: str, stored: str | None = None) -> str | None:
+    """The recording a moment's file shows: as ``shorts`` stored it, else
+    read from a short piece's name (``01a_...`` is the moment's first
+    recording, ``01b_...`` the extra angle its "why" names). None when it
+    cannot be told."""
+    if stored:
+        return stored
+    m = _PIECE.match(name)
+    if m is None:
+        return clip["recording_id"] if "_" + clip["recording_id"] + "_" in name else None
+    if m.group(1) == "a":
+        return clip["recording_id"]
+    angles = [
+        a.group(1) for w in json.loads(clip["why"] or "[]") if (a := _EXTRA_ANGLE.match(str(w)))
+    ]
+    return angles[0] if m.group(1) == "b" and len(angles) == 1 else None
+
+
+def scan_dir_for(path: Path) -> Path | None:
+    """The scan output directory a moment's file lies in (holding scan.sqlite)."""
+    for parent in path.resolve().parents:
+        if (parent / "scan.sqlite").is_file():
+            return parent
+    return None
+
+
+def sync_nudge(db: RatingsDB, key: str, n: int, seconds: float, ref: int | None, under: Path | None) -> dict:
+    """Store a hand-set start for the recording file *n* of moment *key*
+    shows: *seconds* later than the files were cut with, kept relative to
+    the recording of file *ref* (``sync_nudge.nudge``)."""
+    from videobrowser.sync_nudge import nudge
+
+    clip = db.conn.execute("SELECT * FROM clips WHERE clip_key = ?", (key,)).fetchone()
+    if clip is None:
+        raise KeyError("no such moment")
+    rows = db.conn.execute(
+        "SELECT path, recording_id FROM clip_files WHERE clip_key = ? AND machine_id = ? ORDER BY path",
+        (key, db.machine_id),
+    ).fetchall()
+
+    def rec(i: int) -> str | None:
+        if not 0 <= i < len(rows):
+            return None
+        return file_recording(clip, Path(rows[i]["path"]).name, rows[i]["recording_id"])
+
+    rid = rec(n)
+    if rid is None:
+        raise ValueError("cannot tell which recording that file shows; run shorts again")
+    out = under or scan_dir_for(Path(rows[n]["path"]))
+    if out is None or not (out / "scan.sqlite").is_file():
+        raise ValueError("no scan.sqlite above the file: start rate with -o SCAN_DIR")
+    to = rec(ref) if ref is not None else None
+    done = nudge(out, clip["date_label"], rid, seconds, relative_to=to, from_shown=True)
+    return {"recording": rid, "day": clip["date_label"], **done}
+
+
 def moment_file(db: RatingsDB, key: str, n: int) -> Path | None:
     """The *n*-th of this machine's files for *key* (as ``list_moments``
     numbers them), None when there is no such file."""
@@ -690,7 +753,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.FORBIDDEN)
             return
         route = urlparse(self.path).path
-        if route not in ("/api/vote", "/api/reweigh", "/api/compare", "/api/skip"):
+        if route not in ("/api/vote", "/api/reweigh", "/api/compare", "/api/skip", "/api/sync-nudge"):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         if not (self.headers.get("Content-Type") or "").startswith("application/json"):
@@ -710,6 +773,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if route == "/api/compare":
             self._compare()
+            return
+        if route == "/api/sync-nudge":
+            self._sync_nudge()
             return
         if route == "/api/skip":
             try:
@@ -735,6 +801,29 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "keys": keys, "stats": db.stats()})
         except KeyError:
             self._send_json({"error": "no such moment"}, HTTPStatus.NOT_FOUND)
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+        except sqlite3.Error as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        finally:
+            db.close()
+
+    def _sync_nudge(self) -> None:
+        try:
+            length = min(int(self.headers.get("Content-Length") or 0), 65536)
+            data = json.loads(self.rfile.read(length) or b"{}")
+            key, n, seconds = str(data["key"]), int(data["n"]), float(data["seconds"])
+            ref = int(data["ref"]) if data.get("ref") is not None else None
+            if not abs(seconds) <= 600:
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            self._send_json({"error": "need key, n and seconds"}, HTTPStatus.BAD_REQUEST)
+            return
+        db = self._db()
+        try:
+            self._send_json({"ok": True, **sync_nudge(db, key, n, seconds, ref, self.under)})
+        except KeyError as exc:
+            self._send_json({"error": str(exc.args[0])}, HTTPStatus.NOT_FOUND)
         except ValueError as exc:
             self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except sqlite3.Error as exc:
@@ -883,6 +972,9 @@ button{cursor:pointer}
 #stats{margin-left:auto;color:var(--dim)}
 main{display:grid;grid-template-columns:1fr 320px;gap:16px;padding:16px}
 @media (max-width:900px){main{grid-template-columns:1fr}}
+#syncbox{margin:10px 0;padding:8px;border:1px solid var(--line);border-radius:6px}
+#syncbox .row{display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin-top:6px}
+#syncbox button{padding:3px 7px}
 #videos{display:flex;gap:10px;justify-content:center;align-items:flex-start;min-height:60vh}
 video{max-height:78vh;max-width:100%;background:#000;border-radius:8px}
 #videos.many video{max-width:calc(50% - 5px)}
@@ -944,6 +1036,7 @@ body.pairs #votebtns,body.pairs #navbtns,body.pairs #tags{display:none}
       <button id="next" title="Next (→ or space)">Next →</button>
     </div>
     <div id="tags"></div>
+    <div id="syncbox" hidden></div>
     <div class="dim">Why it was picked</div>
     <ul id="why"></ul>
     <p class="dim"><kbd>↑</kbd>/<kbd>K</kbd> up · <kbd>↓</kbd>/<kbd>J</kbd> down · <kbd>0</kbd> clear ·
@@ -1033,13 +1126,14 @@ function showStats(s) {
 
 // A vs B: one video per side (the moment's first file), the right one muted.
 function showPair() {
+  $('syncbox').hidden = true;
   cancelAnimationFrame(syncRaf);
   const box = $('videos');
   box.innerHTML = '';
   box.classList.remove('many');
   $('empty').hidden = list.length > 0;
   $('why').innerHTML = '';
-  if (!list.length) { $('title').textContent = ''; $('pos').textContent = ''; $('sub').textContent = ''; return; }
+  if (!list.length) { $('syncbox').hidden = true; $('title').textContent = ''; $('pos').textContent = ''; $('sub').textContent = ''; return; }
   const p = list[i];
   [['a', '← left'], ['b', 'right →']].forEach(([side, label], k) => {
     const m = p[side], col = document.createElement('div');
@@ -1092,10 +1186,18 @@ async function skipPair() {
 // loops over all of them; a camera shows its first or last frame while the
 // others run. Seeking one video moves the shared clock.
 let syncRaf = 0;
+// Seconds each camera is moved by the sync nudge buttons (0 for the first).
+let nudges = [];
 function syncPlay(videos, starts) {
   cancelAnimationFrame(syncRaf);
-  const base = Math.min(...starts);
-  const lag = starts.map(s => s - base);
+  // Read every frame, so a nudge shows at once.
+  let lag = [];
+  const lags = () => {
+    const at = starts.map((s, k) => s + (nudges[k] || 0));
+    const base = Math.min(...at);
+    lag = at.map(s => s - base);
+  };
+  lags();
   let t0 = performance.now(), ours = 0;
   const span = () => Math.max(...videos.map((v, k) => lag[k] + (v.duration || 0)));
   videos.forEach((v, k) => {
@@ -1107,6 +1209,7 @@ function syncPlay(videos, starts) {
   });
   const set = (v, t) => { ours++; v.currentTime = t; };
   const tick = () => {
+    lags();
     const total = span();
     if (total > 0) {
       const clock = ((performance.now() - t0) / 1000) % total;
@@ -1151,8 +1254,10 @@ function show() {
     v.play().catch(() => { v.muted = true; v.play().catch(() => {}); });
   }
   const starts = m.files.map(f => f.start);
-  if (m.files.length > 1 && starts.every(s => s != null) && new Set(starts).size > 1)
+  nudges = m.files.map(() => 0);
+  if (m.files.length > 1 && starts.every(s => s != null))
     syncPlay([...box.querySelectorAll('video')], starts);
+  showSyncBox(m);
   $('title').innerHTML = '';
   if (m.bucket) { const b = document.createElement('span'); b.className = 'bucket';
     b.textContent = `${m.bucket}`; $('title').append(b, ' '); }
@@ -1201,6 +1306,58 @@ function show() {
     b.onclick = () => toggleTag(t);
     $('tags').appendChild(b);
   });
+}
+
+// Nudge buttons: move a camera against the first one until they line up,
+// then save it as that recording's start (``sync_overrides``) for the next
+// shorts run. The pieces here are 25 fps.
+const FRAME = 0.04;
+function showSyncBox(m) {
+  const box = $('syncbox');
+  box.innerHTML = '';
+  const files = m.files;
+  const movable = files.map((f, k) => k).filter(k => k > 0 && files[k].recording);
+  if (files.length < 2 || !files.every(f => f.start != null) || !movable.length) { box.hidden = true; return; }
+  box.hidden = false;
+  const head = document.createElement('div');
+  head.className = 'dim';
+  head.textContent = 'Out of sync? Move a camera until they line up, then save';
+  box.appendChild(head);
+  for (const k of movable) {
+    const f = files[k];
+    const row = document.createElement('div'); row.className = 'row';
+    const name = document.createElement('span'); name.textContent = f.recording;
+    const value = document.createElement('b');
+    const note = document.createElement('div'); note.className = 'dim';
+    const render = () => { value.textContent = `${nudges[k] >= 0 ? '+' : ''}${nudges[k].toFixed(2)} s`; };
+    const step = d => { nudges[k] = Math.round((nudges[k] + d) * 1000) / 1000; render(); note.textContent = ''; };
+    row.append(name);
+    for (const [label, d, tip] of [['−1 s', -1, 'Show it 1 s earlier'], ['−0.1', -0.1, ''], ['−1 fr', -FRAME, 'One frame earlier'],
+                                   ['+1 fr', FRAME, 'One frame later'], ['+0.1', 0.1, ''], ['+1 s', 1, 'Show it 1 s later']]) {
+      const b = document.createElement('button'); b.textContent = label; if (tip) b.title = tip;
+      b.onclick = () => step(d); row.appendChild(b);
+    }
+    row.appendChild(value);
+    const reset = document.createElement('button'); reset.textContent = 'reset';
+    reset.onclick = () => { nudges[k] = 0; render(); note.textContent = ''; };
+    const saveBtn = document.createElement('button'); saveBtn.textContent = 'save';
+    saveBtn.title = 'Use this for the recording from the next shorts run on';
+    saveBtn.onclick = async () => {
+      saveBtn.disabled = true;
+      try {
+        const r = await fetch('/api/sync-nudge', {method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({key: m.key, n: f.n, seconds: nudges[k], ref: files[0].recording ? files[0].n : null})});
+        const data = await r.json();
+        note.textContent = data.error ? `not saved: ${data.error}` :
+          `saved: ${data.recording} ${(data.after - data.before) >= 0 ? '+' : ''}${(data.after - data.before).toFixed(2)} s` +
+          (data.relative_to ? ` (kept against ${data.relative_to})` : '') + '; run shorts again to cut with it';
+      } catch (e) { note.textContent = `not saved: ${e}`; }
+      saveBtn.disabled = false;
+    };
+    row.append(reset, saveBtn);
+    render();
+    box.append(row, note);
+  }
 }
 
 async function save(m) {

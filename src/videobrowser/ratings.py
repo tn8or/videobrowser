@@ -93,6 +93,8 @@ CREATE TABLE IF NOT EXISTS clip_files (
     -- When the file's first frame was filmed, on the day's shared clock (s);
     -- the rating page plays a moment's cameras in step with it.
     start REAL,
+    -- The recording the file shows (its sync can be nudged from the page).
+    recording_id TEXT,
     PRIMARY KEY (clip_key, machine_id, kind, path)
 );
 
@@ -176,7 +178,7 @@ class ClipRecord:
     camera: str | None = None
     features: dict = field(default_factory=dict)
     heuristic_score: float | None = None
-    # (kind, path) or (kind, path, start on the day clock)
+    # (kind, path), (kind, path, start on the day clock) or (..., start, recording shown)
     files: list[tuple] = field(default_factory=list)
     # Why the pipeline kept it (``Moment.why``), shown on the rating page.
     why: list[str] = field(default_factory=list)
@@ -205,8 +207,11 @@ class RatingsDB:
         columns = {r["name"] for r in conn.execute("PRAGMA table_info(clips)")}
         if "why" not in columns:  # files from before the rating page
             conn.execute("ALTER TABLE clips ADD COLUMN why TEXT NOT NULL DEFAULT '[]'")
-        if "start" not in {r["name"] for r in conn.execute("PRAGMA table_info(clip_files)")}:
+        file_columns = {r["name"] for r in conn.execute("PRAGMA table_info(clip_files)")}
+        if "start" not in file_columns:
             conn.execute("ALTER TABLE clip_files ADD COLUMN start REAL")
+        if "recording_id" not in file_columns:
+            conn.execute("ALTER TABLE clip_files ADD COLUMN recording_id TEXT")
         row = conn.execute("SELECT value FROM meta WHERE key = 'machine_id'").fetchone()
         if row is None:
             machine_id = uuid.uuid4().hex
@@ -253,11 +258,15 @@ class RatingsDB:
                 "UPDATE clips SET model_score = ?, model_version = ? WHERE clip_key = ?",
                 (record.model_score, record.model_version, key),
             )
-        for kind, path, *start in record.files:
+        for kind, path, *rest in record.files:
+            # (kind, path[, start on the day's clock[, recording shown]])
+            start = rest[0] if rest else None
+            shows = rest[1] if len(rest) > 1 else None
             self.conn.execute(
-                "INSERT INTO clip_files(clip_key, machine_id, kind, path, start) VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(clip_key, machine_id, kind, path) DO UPDATE SET start = excluded.start",
-                (key, self.machine_id, kind, str(path), start[0] if start else None),
+                "INSERT INTO clip_files(clip_key, machine_id, kind, path, start, recording_id) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(clip_key, machine_id, kind, path) DO UPDATE SET "
+                "start = excluded.start, recording_id = COALESCE(excluded.recording_id, clip_files.recording_id)",
+                (key, self.machine_id, kind, str(path), start, shows),
             )
         if self.latest_vote(key) is None:
             self._inherit(key, record)
