@@ -1701,11 +1701,12 @@ def _source_for(segment: Segment, clips: list[ClipRow]) -> tuple[Path, float, fl
 _probe_once = lru_cache(maxsize=None)(probe)
 
 
-def _from_source(day: DayData, segment: Segment, dest: Path) -> Path:
-    """9:16 cut straight from the GoPro files (no HUD), looking into corners."""
+def _from_source(day: DayData, segment: Segment, dest: Path, types: list[str] | None = None) -> Path:
+    """9:16 cut straight from the GoPro files (no HUD), looking into corners.
+    *types*: the moment's theme, for ``vertical.framing``."""
     from videobrowser.gopro import Chapter, Recording
     from videobrowser.riders import TrackPoint
-    from videobrowser.vertical import export_vertical, focus_samples
+    from videobrowser.vertical import export_vertical, focus_samples, framing, rider_share
 
     clock = day.clocks[segment.recording_id]
     recording = Recording(segment.recording_id, "", segment.recording_id)
@@ -1715,7 +1716,7 @@ def _from_source(day: DayData, segment: Segment, dest: Path) -> Path:
             Chapter(ref.path, "", i, segment.recording_id, ref.duration, ref.offset, info)
         )
     end = min(segment.t_end, clock.duration)
-    window = ClipWindow(segment.t_start, end, segment.recording_id, [], 0.0, [])
+    window = ClipWindow(segment.t_start, end, segment.recording_id, list(types or []), 0.0, [])
     _speeds, turns = _day_gps(day, segment.recording_id)
     if not day.riding.get(segment.recording_id):
         turns = []  # a helmet camera already looks into the corner (see exports)
@@ -1730,9 +1731,12 @@ def _from_source(day: DayData, segment: Segment, dest: Path) -> Path:
     from videobrowser.redetect import window_tracks
 
     rotation = day.rotations[segment.recording_id]
-    tracks = window_tracks(recording, window, rotation, day.profiles.get(segment.recording_id, ""), tracks)
+    profile = day.profiles.get(segment.recording_id, "")
+    tracks = window_tracks(recording, window, rotation, profile, tracks)
+    riders = focus_samples(window, tracks, [], day.facing(segment.recording_id))
+    layout, fallback = framing(window, profile, rider_share(window, riders))
     focus = focus_samples(window, tracks, turns, day.facing(segment.recording_id))
-    return export_vertical(recording, window, dest, rotation, focus)
+    return export_vertical(recording, window, dest, rotation, focus, fallback_cx=fallback, layout=layout)
 
 
 def collect_short(
@@ -1761,7 +1765,7 @@ def collect_short(
     dest.mkdir(parents=True, exist_ok=True)
     lines = [f"{plan.name}: {len(plan.moments)} moments, {plan.duration:.0f} s", ""]
     copied: dict[Path, str] = {}
-    cuts: list[tuple[Segment, str]] = []
+    cuts: list[tuple[Segment, str, list[str]]] = []
     pieces: list[tuple[str, float, float]] = []  # file name, start in it, seconds
     sources: list[tuple[Segment, float, float, str]] = []  # recording span of each piece
     for i, moment in enumerate(plan.moments, start=1):
@@ -1773,7 +1777,9 @@ def collect_short(
             try:
                 if found is None:
                     name = f"{stem}.mp4"
-                    cuts.append((segment, name))
+                    # The moment's theme frames its own camera (a corner on a
+                    # low camera: ``vertical.framing``), not an extra angle.
+                    cuts.append((segment, name, [moment.theme] if j == 0 else []))
                     use = "whole file"
                     file_t0 = segment.t_start
                     start, duration = 0.0, segment.duration
@@ -1800,10 +1806,10 @@ def collect_short(
     if len(lines) == 2:
         return None
 
-    def cut(item: tuple[Segment, str]) -> None:
-        segment, name = item
+    def cut(item: tuple[Segment, str, list[str]]) -> None:
+        segment, name, types = item
         try:
-            _from_source(day, segment, dest / name)
+            _from_source(day, segment, dest / name, types)
         except Exception as exc:
             raise RuntimeError(f"{segment.recording_id}@{segment.t_start:.0f}s: {exc}") from exc
 

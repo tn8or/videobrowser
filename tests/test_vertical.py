@@ -422,3 +422,26 @@ def test_one_frame_of_own_exhaust_at_the_edge_does_not_pull_the_crop():
     exhaust = [TrackPoint(2.0, 0.1, 112, 90.7, 292, 1.0, 0, 2, 640, 360)]
     samples = focus_samples(win, {1: rider, 2: exhaust}, [], "rear")
     assert samples and all(s.cx > 0.6 for s in samples)
+
+
+def test_framing_a_corner_on_a_low_side_camera():
+    from videobrowser.events import ClipWindow
+    from videobrowser.vertical import FocusSample, framing, rider_share
+
+    corner = ClipWindow(10.0, 18.0, "GX", ["corner"], 0.0, [])
+    puck = ClipWindow(10.0, 18.0, "GX", ["kneepuck"], 0.0, [])
+    action = ClipWindow(10.0, 18.0, "GX", ["action"], 0.0, [])
+    # Boot and asphalt: the whole width.
+    assert framing(corner, "ground", 0.0) == ("wide", 0.5)
+    # A rider in most of it is the picture.
+    riders = [FocusSample(10.0 + i / 5, 0.4) for i in range(30)]
+    assert rider_share(corner, riders) == 0.75
+    assert framing(corner, "ground", rider_share(corner, riders))[0] == "follow"
+    # A glimpse of one far ahead is not.
+    assert framing(corner, "ground", rider_share(corner, riders[:7]))[0] == "wide"
+    # A kneepuck on a side camera centres where the knee touches down.
+    layout, cx = framing(puck, "side", 0.0)
+    assert layout == "follow" and abs(cx - 0.40) < 1e-9
+    # Other cameras and other moments keep the follow crop.
+    assert framing(corner, "cockpit", 0.0) == ("follow", 0.5)
+    assert framing(action, "ground", 0.0) == ("follow", 0.5)

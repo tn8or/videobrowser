@@ -463,7 +463,7 @@ def test_collect_short_cuts_in_parallel_and_keeps_order(tmp_path, monkeypatch):
     day = shorts.DayData("2026-08-01", {"A": CameraClock("A", 1000.0, 100.0, [])}, {"A": "cockpit"}, {"A": 0}, [], [])
     started = threading.Barrier(3, timeout=5)
 
-    def cut(day_data, segment, dest):
+    def cut(day_data, segment, dest, types=None):
         started.wait()  # all three cuts must be running at once
         dest.write_bytes(b"clip")
         return dest
@@ -477,7 +477,7 @@ def test_collect_short_cuts_in_parallel_and_keeps_order(tmp_path, monkeypatch):
     assert [line.split("_")[0] for line in listed] == ["01", "02", "03"]
     assert len(list(out.glob("*.mp4"))) == 3
 
-    def broken(day_data, segment, dest):
+    def broken(day_data, segment, dest, types=None):
         if segment.t_start == 30:
             raise RuntimeError("ffmpeg died")
         return dest
@@ -652,7 +652,7 @@ def test_collect_short_gives_each_piece_its_start_on_the_day_clock(tmp_path, mon
         {"R": "rear", "F": "cockpit"}, {"R": 0, "F": 0}, [],
         [shorts.ClipRow("R", 40.0, 52.0, "approaching_rider", rear_clip, None)],
     )
-    monkeypatch.setattr(shorts, "_from_source", lambda d, seg, dest: dest.write_bytes(b"front") or dest)
+    monkeypatch.setattr(shorts, "_from_source", lambda d, seg, dest, types=None: dest.write_bytes(b"front") or dest)
     moment = Moment("overtaken", 1044.0, 1053.0, 2.0, [Segment("R", 44.0, 50.0), Segment("F", 46.7, 50.0)])
     names, starts = {}, {}
     shorts.collect_short(shorts.ShortPlan("overhalet-01", "overtaken", [moment]), day, tmp_path / "s",
@@ -871,7 +871,7 @@ def test_collect_short_finished_renders_and_maps_chapters(tmp_path, monkeypatch)
 
     chapters = [ChapterRef(Path("GX010001.MP4"), 0.0, 60.0), ChapterRef(Path("GX020001.MP4"), 60.0, 60.0)]
     day = shorts.DayData("2026-08-01", {"A": CameraClock("A", 1000.0, 120.0, chapters)}, {"A": "cockpit"}, {"A": 180}, [], [])
-    monkeypatch.setattr(shorts, "_from_source", lambda d, segment, dest: dest.write_bytes(b"clip") or dest)
+    monkeypatch.setattr(shorts, "_from_source", lambda d, segment, dest, types=None: dest.write_bytes(b"clip") or dest)
     rendered, timelines = [], []
     monkeypatch.setattr(cuts, "render_short", lambda pieces, dest: rendered.append((pieces, dest)) or dest)
     monkeypatch.setattr(

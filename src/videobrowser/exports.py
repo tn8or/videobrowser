@@ -462,7 +462,7 @@ def export_verticals(
     *ratings*: register them in the local ratings database."""
     from videobrowser.racebox_align import load_track
     from videobrowser.themes import facing
-    from videobrowser.vertical import export_vertical, focus_samples
+    from videobrowser.vertical import export_vertical, focus_samples, framing, rider_share
 
     sessions_dir = sessions_dir or (out_dir / "sessions")
     ctx = None
@@ -558,12 +558,16 @@ def export_verticals(
                 from videobrowser.redetect import window_tracks
 
                 follow = window_tracks(recording, window, rotation, profile, tracks)
+                seen = rider_share(window, focus_samples(window, follow, [], looks))
+                layout, fallback = framing(window, profile, seen)
                 return export_vertical(
                     recording,
                     window,
                     vdir / _clip_name(window),
                     rotation,
                     focus_samples(window, follow, turns, looks),
+                    fallback_cx=fallback,
+                    layout=layout,
                     overlay_factory=factory_for(window) if factory_for else None,
                 )
 

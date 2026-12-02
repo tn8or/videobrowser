@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 import subprocess
 import threading
+from pathlib import Path
 
 import numpy as np
 
@@ -63,7 +64,10 @@ def _get_tracker() -> RiderTracker:
     if _tracker is None:
         from videobrowser.pipeline import pick_device
 
-        _tracker = RiderTracker("yolo11n.pt", pick_device("auto"), 0.25)
+        # The scan's model: the copy beside the code when there is one, so
+        # ultralytics does not fetch another into the working folder.
+        local = Path(__file__).resolve().parents[2] / "yolo11n.pt"
+        _tracker = RiderTracker(str(local) if local.is_file() else "yolo11n.pt", pick_device("auto"), 0.25)
         _tracker.load()
     return _tracker
 
