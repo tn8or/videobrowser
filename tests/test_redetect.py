@@ -64,3 +64,15 @@ def test_a_track_that_leaps_across_the_frame_is_split():
     out = split_jumps({4: [_p(1.0, 0.5, 4), _p(1.2, 0.52, 4), _p(1.4, 0.2, 4), _p(1.6, 0.21, 4)]})
     assert [round((p.x1 + p.x2) / 2 / p.frame_w, 2) for p in out[4]] == [0.5, 0.52]
     assert [p.track_id for p in out[SPLIT_IDS]] == [SPLIT_IDS, SPLIT_IDS]
+
+
+def test_the_scene_is_where_the_dark_own_bike_is_not():
+    import numpy as np
+
+    from videobrowser.redetect import scene_centres
+
+    frame = np.full((540, 960, 3), 20, np.uint8)  # dash and fork: near black
+    frame[:, 700:] = 140  # road and grass on the right
+    even = np.full((540, 960, 3), 120, np.uint8)
+    (_, right), (_, middle) = scene_centres([(0.0, frame), (0.2, even)])
+    assert right > 0.75 and middle == 0.5

@@ -40,7 +40,7 @@ def test_verticals_follow_scan_tracks_and_overlay_only_when_sure(tmp_path, monke
     monkeypatch.setattr(rbs, "recording_start_utc", lambda rec, ctx: 1785571200.0)
     calls = []
 
-    def fake_export(recording, window, dest, rotation, samples, overlay_factory=None, fallback_cx=0.5, layout="follow"):
+    def fake_export(recording, window, dest, rotation, samples, overlay_factory=None, fallback_cx=0.5, layout="follow", zoom=False):
         calls.append((window, samples, overlay_factory))
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(b"v")

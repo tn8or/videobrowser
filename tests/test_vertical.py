@@ -473,3 +473,31 @@ def test_crop_goes_back_to_the_fallback_once_the_rider_is_long_gone():
     centers = crop_centers(samples, 0.0, int(20 * fps), fps, half_width=0.16, fallback=0.5)
     assert centers[int((0.8 + RIDER_HOLD_S - 0.5) * fps)] > 0.75  # held a while
     assert abs(centers[-1] - 0.5) < 0.01  # then still in the middle
+
+
+def test_zoom_only_on_4k_and_towards_a_rider_high_in_the_picture():
+    from videobrowser.vertical import ZOOM_MAX, sendcmd_boxes, zoom_boxes, zoom_path
+
+    fps = 5.0
+    high = [FocusSample(2.0 + 0.2 * i, 0.8, 0.1) for i in range(20)]  # 2-6 s, rider near the top
+    factor, ys = zoom_path(high, 0.0, 60, fps, 2160)
+    assert abs(factor[29] - ZOOM_MAX) < 0.05 and factor[0] < 1.01  # eased in
+    assert abs(factor[-1] - 1.0) < 0.01  # and out after the rider has gone
+    assert np.all(zoom_path(high, 0.0, 60, fps, 1520)[0] == 1.0)  # 2.7K: none
+    low = [FocusSample(2.0 + 0.2 * i, 0.8, 0.6) for i in range(20)]
+    assert np.all(zoom_path(low, 0.0, 60, fps, 2160)[0] == 1.0)  # rider low: none
+    centers = np.full(60, 0.8)
+    boxes = zoom_boxes(centers, factor, ys, 3840, 2160, 1216, 2160)
+    x, y, w, h = boxes[29]
+    assert (w, h) == (810, 1440) and y == 0 and x + w <= 3840 and h >= 1080
+    assert np.all(boxes % 2 == 0)
+    assert "crop@vc w 810, crop@vc h 1440" in sendcmd_boxes(boxes, fps)
+
+
+def test_with_no_rider_the_crop_keeps_to_the_scene():
+    scene = [(0.2 * i, 0.8) for i in range(50)]
+    rider = [_pt(0.2 * i, 1, 0.3) for i in range(5)]  # until 0.8 s
+    samples = focus_samples(_window(), {1: rider}, [], "front", scene)
+    assert [round(s.cx, 1) for s in samples if s.t <= 0.8] == [0.3] * 5
+    assert all(s.cx == 0.8 for s in samples if s.t > 0.8)
+    assert min(s.t for s in samples if s.t > 0.8) >= 0.8 + 3.0  # after the rider hold

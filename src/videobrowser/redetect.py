@@ -60,6 +60,13 @@ SPLIT_IDS = 3_000_000
 # VIDEOBROWSER_REDETECT=0 keeps to the scan's stored boxes.
 ENV = "VIDEOBROWSER_REDETECT"
 
+# Where the scene is when no rider is: the part of the frame a 9:16 crop
+# finds least dark (the dash, the fork and the screen are near black; road,
+# grass and sky are not), when it is this much less dark than the middle.
+DARK_V = 50
+SCENE_GAIN = 0.05
+_scenes: dict[tuple[str, float], list[tuple[float, float]]] = {}
+
 _lock = threading.Lock()
 _tracker: RiderTracker | None = None
 _failed = False
@@ -108,6 +115,31 @@ def _decode(recording: Recording, window: ClipWindow, rotation: int) -> list[tup
             frame = np.frombuffer(raw, np.uint8, size, i * size).reshape(height, DECODE_W, 3)
             out.append((lo + i / FPS, frame))
     return out
+
+
+def scene_centres(frames: list[tuple[float, np.ndarray]]) -> list[tuple[float, float]]:
+    """(time, crop centre 0..1) per frame: where a full-height 9:16 crop
+    shows the least of the dark own bike; the middle when no side is clearly
+    better (``SCENE_GAIN``)."""
+    import cv2
+
+    out = []
+    for t, frame in frames:
+        small = cv2.resize(frame, (96, max(2, round(96 * frame.shape[0] / frame.shape[1]))), interpolation=cv2.INTER_AREA)
+        dark = (cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[:, :, 2] < DARK_V).mean(axis=0)
+        k = max(1, min(96, round(96 * small.shape[0] * 9 / 16 / small.shape[1])))
+        share = np.convolve(dark, np.ones(k) / k, mode="valid")
+        best = int(np.argmin(share))
+        middle = share[len(share) // 2]
+        cx = (best + k / 2) / 96 if share[best] < middle - SCENE_GAIN else 0.5
+        out.append((t, float(cx)))
+    return out
+
+
+def scene_samples(recording_id: str, window: ClipWindow) -> list[tuple[float, float]]:
+    """``scene_centres`` of the frames the last ``detect_window`` on this
+    window decoded; empty when it did not run."""
+    return _scenes.get((recording_id, round(window.t_start, 2)), [])
 
 
 def _scaled(p: TrackPoint, t: float, k: float, w: int, h: int, dx: float = 0.0, dy: float = 0.0) -> TrackPoint:
@@ -236,6 +268,7 @@ def detect_window(
         frames = _decode(recording, window, rotation)
         if not frames:
             return None
+        _scenes[(recording.recording_id, round(window.t_start, 2))] = scene_centres(frames)
         with _lock:
             tracker = _get_tracker()
             tracker.reset()

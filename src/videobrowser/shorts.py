@@ -1706,7 +1706,7 @@ def _from_source(day: DayData, segment: Segment, dest: Path, types: list[str] | 
     *types*: the moment's theme, for ``vertical.framing``."""
     from videobrowser.gopro import Chapter, Recording
     from videobrowser.riders import TrackPoint
-    from videobrowser.vertical import export_vertical, focus_samples, framing, rider_share
+    from videobrowser.vertical import export_vertical, focus_samples, framing, rider_share, zooms
 
     clock = day.clocks[segment.recording_id]
     recording = Recording(segment.recording_id, "", segment.recording_id)
@@ -1735,8 +1735,13 @@ def _from_source(day: DayData, segment: Segment, dest: Path, types: list[str] | 
     tracks = window_tracks(recording, window, rotation, profile, tracks)
     riders = focus_samples(window, tracks, [], day.facing(segment.recording_id))
     layout, fallback = framing(window, profile, rider_share(window, riders))
-    focus = focus_samples(window, tracks, turns, day.facing(segment.recording_id))
-    return export_vertical(recording, window, dest, rotation, focus, fallback_cx=fallback, layout=layout)
+    from videobrowser.redetect import scene_samples
+
+    scene = scene_samples(segment.recording_id, window) if zooms(profile) else []
+    focus = focus_samples(window, tracks, turns, day.facing(segment.recording_id), scene)
+    return export_vertical(
+        recording, window, dest, rotation, focus, fallback_cx=fallback, layout=layout, zoom=zooms(profile)
+    )
 
 
 def collect_short(
