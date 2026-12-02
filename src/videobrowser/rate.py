@@ -530,18 +530,33 @@ def _shown_files(files: list[tuple], under: Path | None) -> list[tuple[int, tupl
     return _distinct(present)
 
 
+def _piece_key(f: tuple) -> tuple | None:
+    """A short piece cut from the source, by what it shows: its name without
+    the place in its short (``04_`` / ``04b_``) and its start on the day's
+    clock. None for files without a start."""
+    start = f[2] if len(f) > 2 else None
+    if start is None:
+        return None
+    return (re.sub(r"^\d{2}[a-h]?_", "", Path(f[1]).name), round(float(start), 2))
+
+
 def _distinct(files: list[tuple[int, tuple]]) -> list[tuple[int, tuple]]:
     """*files* without copies of the same clip: a moment that lands in two
     shorts (an action short and a theme short) has the same scan clip copied
     into both. ``_identity`` matches that copy and not another clip that
-    only shares its size and timestamp."""
-    seen: set[tuple[int, int]] = set()
+    only shares its size and timestamp. A piece no scan clip covered is cut
+    anew for each short (another file, another timestamp), so pieces also
+    count as the same when their name and start are (``_piece_key``)."""
+    seen: set = set()
     out = []
     for i, f in files:
         same = _identity(f[1])
-        if same in seen:
+        piece = _piece_key(f)
+        if same in seen or (piece is not None and piece in seen):
             continue
         seen.add(same)
+        if piece is not None:
+            seen.add(piece)
         out.append((i, f))
     return out
 

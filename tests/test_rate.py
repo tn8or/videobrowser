@@ -550,3 +550,17 @@ def test_novelty_compares_only_vectors_of_one_picture_model():
     ]
     found = novelty(moments)  # used to crash stacking 4- and 8-wide vectors
     assert found["c"] == pytest.approx(0.0) and set(found) == {"v1", "v2", "c"}
+
+
+def test_a_piece_cut_anew_for_each_short_shows_once(tmp_path):
+    db = RatingsDB.open(tmp_path / "r.sqlite")
+    one, two = tmp_path / "action-16", tmp_path / "kurver-01"
+    one.mkdir()
+    two.mkdir()
+    a, b = one / "04_125621_corner_front.mp4", two / "04_125621_corner_front.mp4"
+    a.write_bytes(b"cut once")
+    b.write_bytes(b"cut again")  # another encode: other bytes, other time
+    key = db.register(_record(tmp_path, 14.0, "corner", [("short", a, 1381.754), ("short", b, 1381.754)]))
+    [m] = [m for m in list_moments(db) if m["key"] == key]
+    assert len(m["files"]) == 1
+    db.close()
