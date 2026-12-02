@@ -183,6 +183,15 @@ def _track_days(
     return days
 
 
+def _a_copy(days, meta) -> bool:
+    """Whether the shorts leave this recording out as a copy of another
+    (``shorts.load_days``): it has no clock on its day."""
+    if days is None:
+        return False
+    day = days.get(meta["date_label"])
+    return day is not None and meta["recording_id"] not in day.clocks
+
+
 def _on_track(
     db: ScanDB, days, meta, pairs: list, column: str, min_speed: float, max_share: float
 ) -> list:
@@ -389,6 +398,9 @@ def export_horizontals(
             except (ProbeError, OSError) as exc:
                 print(f"{at} {rid}: source unavailable ({exc}); skipped")
                 continue
+            if _a_copy(days, meta):
+                print(f"{at} {rid}: a copy of another recording (videobrowser copies); skipped")
+                continue
             pairs = _on_track(db, days, meta, pairs, "clip_path", min_speed, max_vehicle_share)
             pairs = _skip_low(db, verdicts, meta, pairs, "clip_path")
             clip_dir = out_dir / "clips" / meta["date_label"]
@@ -487,6 +499,9 @@ def export_verticals(
                 recording = recording_from_meta(meta)
             except (ProbeError, OSError) as exc:
                 print(f"{at} {rid}: source unavailable ({exc}); skipped")
+                continue
+            if _a_copy(days, meta):
+                print(f"{at} {rid}: a copy of another recording (videobrowser copies); skipped")
                 continue
             pairs = _on_track(db, days, meta, pairs, "vertical_path", min_speed, max_vehicle_share)
             pairs = _skip_low(db, verdicts, meta, pairs, "vertical_path")
