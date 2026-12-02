@@ -614,7 +614,7 @@ def sync_nudge(db: RatingsDB, key: str, n: int, seconds: float, ref: int | None,
     rid = rec(n)
     if rid is None:
         raise ValueError("cannot tell which recording that file shows; run shorts again")
-    out = under or scan_dir_for(Path(rows[n]["path"]))
+    out = scan_dir_for(Path(rows[n]["path"])) or under
     if out is None or not (out / "scan.sqlite").is_file():
         raise ValueError("no scan.sqlite above the file: start rate with -o SCAN_DIR")
     to = rec(ref) if ref is not None else None

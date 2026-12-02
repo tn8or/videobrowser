@@ -101,3 +101,21 @@ def test_the_rating_page_saves_a_nudge_for_the_file_it_moved(tmp_path):
     db.close()
     assert done["recording"] == "FRONT" and done["relative_to"] == "REAR"
     assert abs(done["after"] - 988.4) < 1e-9
+
+
+def test_the_rating_page_finds_the_scan_dir_when_started_on_a_subfolder(tmp_path):
+    out = _scan(tmp_path, {"REAR": 1001.0, "FRONT": 990.0})
+    piece_dir = out / "shorts" / DAY / "action-11"
+    piece_dir.mkdir(parents=True)
+    rear, front = piece_dir / "02a_x_rear.mp4", piece_dir / "02b_x_front.mp4"
+    rear.write_bytes(b"rear")
+    front.write_bytes(b"front")
+    db = RatingsDB.open(Path(os.environ["VIDEOBROWSER_RATINGS"]))
+    key = db.register(ClipRecord(
+        date_label=DAY, recording_id="REAR", recording_duration=600.0, theme="action",
+        t_start=10.0, t_end=18.0, utc_start=1011.0, camera="rear+front", features={},
+        files=[("short", rear, 1011.0, "REAR"), ("short", front, 1011.0, "FRONT")],
+    ))
+    done = sync_nudge(db, key, 1, -1.6, 0, out / "shorts")  # rate -o OUT/shorts
+    db.close()
+    assert done["recording"] == "FRONT" and abs(done["after"] - 988.4) < 1e-9
