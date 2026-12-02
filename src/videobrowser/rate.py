@@ -89,6 +89,7 @@ CHUNK = 1 << 20
 _SAMPLE = 65536
 # (path, size, mtime_ns) -> identity, so a vote does not re-read every file.
 _identity_cache: dict[tuple, tuple] = {}
+_REWEIGH_LOCK = threading.Lock()
 
 
 def list_moments(
@@ -698,7 +699,10 @@ class _Handler(BaseHTTPRequestHandler):
         if route == "/api/reweigh":
             db = self._db()
             try:
-                self._send_json({"ok": True, "done": reweigh(db), "stats": db.stats()})
+                # One at a time: a second click (or tab) waits for the first.
+                with _REWEIGH_LOCK:
+                    done = reweigh(db)
+                self._send_json({"ok": True, "done": done, "stats": db.stats()})
             except sqlite3.Error as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             finally:
@@ -995,12 +999,25 @@ async function load() {
 }
 
 async function nextRound() {
+  if ($('again').disabled) return;  // already re-weighing
   $('again').disabled = true;
-  const r = await fetch('/api/reweigh', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
-  const data = await r.json();
-  if (data.stats) showStats(data.stats);
-  $('reweighed').textContent = data.done || '';
-  $('again').disabled = false;
+  // Training takes a few seconds: say so, so the page does not look stuck.
+  const began = performance.now();
+  const say = () => { $('reweighed').textContent =
+    `Re-weighing the score from your votes… ${((performance.now() - began) / 1000).toFixed(0)} s`; };
+  say();
+  const timer = setInterval(say, 500);
+  try {
+    const r = await fetch('/api/reweigh', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    const data = await r.json();
+    if (data.stats) showStats(data.stats);
+    $('reweighed').textContent = data.done || data.error || '';
+  } catch (e) {
+    $('reweighed').textContent = `Re-weighing failed (${e}); drawing the next round with the old score`;
+  } finally {
+    clearInterval(timer);
+    $('again').disabled = false;
+  }
   await load();
 }
 

@@ -289,3 +289,22 @@ def test_looks_liked_uses_one_picture_model_even_at_the_same_length():
     assert back.picture_model == DEFAULT_MODEL and back.looks_liked({**query, "picture_model": "other:w"}) is None
     old = learn.Refs.from_json({k: v for k, v in refs.to_json().items() if k != "picture_model"})
     assert old.picture_model is None and old.looks_liked(query) is not None  # models stored before still work
+
+
+def test_fit_gram_form_matches_plain_gradient_steps():
+    import numpy as np
+
+    from videobrowser import learn
+
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal((40, 90)) / 5  # wider than tall: the Gram form
+    y = (x[:, 0] > 0).astype(float)
+    w = np.ones(40)
+    coef, bias = learn._fit(x, y, w)
+    plain, pbias = np.zeros(90), 0.0
+    total = w.sum()
+    for _ in range(learn.STEPS):
+        err = (learn._sigmoid(x @ plain + pbias) - y) * w
+        plain -= 0.5 * (x.T @ err / total + learn.L2 * plain / total)
+        pbias -= 0.5 * err.sum() / total
+    assert np.allclose(coef, plain, atol=1e-10) and abs(bias - pbias) < 1e-10

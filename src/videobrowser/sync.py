@@ -13,7 +13,14 @@ line them up:
 2. **Audio**: front and rear cameras hear the engine differently, but throttle
    and gear changes still move both loudness envelopes at the same instant.
    The envelopes are cross-correlated within a second of the GPS estimate,
-   and the result is used only when the match is clear.
+   and the result is used only when the match is clear. When that finds no
+   clear match (the estimate can be further off: 1.6 s on 2026-07-31), a
+   wider search runs over several shorter windows across the overlap, and
+   is used only when most of the clear windows agree on one shift.
+
+A recording can also be placed by hand (``sync_overrides`` in scan.sqlite,
+``videobrowser sync-nudge``, or the nudge buttons on the rating page): that
+start is used instead of all of the above.
 """
 
 from __future__ import annotations
@@ -39,6 +46,22 @@ AUDIO_SPAN_S = 90.0
 AUDIO_MIN_PEAK = 0.3
 # ... and when it beats the best lag outside +/-0.15 s by this ratio.
 AUDIO_MIN_MARGIN = 1.2
+# The wider search when the one above finds nothing clear: this far either
+# side, over windows this long, one every AUDIO_WIDE_STEP_S of the overlap
+# (at most AUDIO_WIDE_WINDOWS of them, spread evenly).
+AUDIO_WIDE_S = 3.0
+AUDIO_WIDE_SPAN_S = 60.0
+AUDIO_WIDE_STEP_S = 60.0
+AUDIO_WIDE_WINDOWS = 10
+# A window counts when its peak is this clear (lower than above: one window
+# alone does not decide) ...
+AUDIO_WIDE_MIN_PEAK = 0.1
+AUDIO_WIDE_MIN_MARGIN = 1.5
+# ... and the shift is used when at least this many counting windows, and
+# this share of them, lie within AUDIO_WIDE_AGREE_S of their median.
+AUDIO_WIDE_MIN_AGREE = 3
+AUDIO_WIDE_AGREE_SHARE = 0.6
+AUDIO_WIDE_AGREE_S = 0.1
 
 
 @dataclass(frozen=True)
@@ -200,6 +223,45 @@ def best_lag(reference: np.ndarray, other: np.ndarray, max_lag_s: float = AUDIO_
     return (i - max_lag) / ENV_RATE, float(arr[i]), runner
 
 
+def _window_lag(
+    reference: CameraClock, other: CameraClock, u0: float, length: float, search_s: float
+) -> tuple[float, float, float]:
+    """``best_lag`` of the two cameras' envelopes over day time ``[u0, u0 + length)``."""
+    ref_env = envelope(audio_window(reference, u0 - search_s - reference.start_utc, length + 2 * search_s))
+    oth_env = envelope(audio_window(other, u0 - search_s - other.start_utc, length + 2 * search_s))
+    return best_lag(ref_env, oth_env, search_s)
+
+
+def agreed_lag(windows: list[tuple[float, float, float]]) -> float | None:
+    """The shift most clear windows (``(lag, peak, runner_up)``) agree on, or None."""
+    clear = [
+        lag for lag, peak, runner in windows
+        if peak >= AUDIO_WIDE_MIN_PEAK and peak >= AUDIO_WIDE_MIN_MARGIN * max(runner, 1e-6)
+    ]
+    if len(clear) < AUDIO_WIDE_MIN_AGREE:
+        return None
+    median = float(np.median(clear))
+    agree = [lag for lag in clear if abs(lag - median) <= AUDIO_WIDE_AGREE_S]
+    if len(agree) < AUDIO_WIDE_MIN_AGREE or len(agree) < AUDIO_WIDE_AGREE_SHARE * len(clear):
+        return None
+    return float(np.median(agree))
+
+
+def wide_audio_offset(reference: CameraClock, other: CameraClock) -> float | None:
+    """``audio_offset`` searched ``AUDIO_WIDE_S`` either side, over several
+    windows across the overlap; None unless most clear windows agree."""
+    span = overlap(reference, other)
+    if span is None:
+        return None
+    lo, hi = span[0] + AUDIO_WIDE_S, span[1] - AUDIO_WIDE_S - AUDIO_WIDE_SPAN_S
+    if hi < lo:
+        return None
+    count = min(AUDIO_WIDE_WINDOWS, int((hi - lo) // AUDIO_WIDE_STEP_S) + 1)
+    starts = np.linspace(lo, hi, count) if count > 1 else np.array([lo])
+    windows = [_window_lag(reference, other, float(u0), AUDIO_WIDE_SPAN_S, AUDIO_WIDE_S) for u0 in starts]
+    return agreed_lag(windows)
+
+
 def audio_offset(reference: CameraClock, other: CameraClock) -> float | None:
     """Correction (s) to add to *other*'s start from engine sound, or None."""
     span = overlap(reference, other)
@@ -207,17 +269,14 @@ def audio_offset(reference: CameraClock, other: CameraClock) -> float | None:
         return None
     lo, hi = span
     length = min(AUDIO_SPAN_S, hi - lo - 2 * AUDIO_SEARCH_S)
-    if length < 20.0:
-        return None
-    mid = 0.5 * (lo + hi)
-    u0 = mid - 0.5 * length
-    pad = AUDIO_SEARCH_S
-    ref_env = envelope(audio_window(reference, u0 - pad - reference.start_utc, length + 2 * pad))
-    oth_env = envelope(audio_window(other, u0 - pad - other.start_utc, length + 2 * pad))
-    lag, peak, runner = best_lag(ref_env, oth_env)
-    if peak < AUDIO_MIN_PEAK or peak < AUDIO_MIN_MARGIN * max(runner, 1e-6):
-        return None
-    return lag
+    if length >= 20.0:
+        mid = 0.5 * (lo + hi)
+        lag, peak, runner = _window_lag(reference, other, mid - 0.5 * length, length, AUDIO_SEARCH_S)
+        # A peak on the edge of the search is a shift further out: search wider.
+        at_edge = abs(lag) >= AUDIO_SEARCH_S - 0.5 / ENV_RATE
+        if not at_edge and peak >= AUDIO_MIN_PEAK and peak >= AUDIO_MIN_MARGIN * max(runner, 1e-6):
+            return lag
+    return wide_audio_offset(reference, other)
 
 
 # --- day alignment --------------------------------------------------------

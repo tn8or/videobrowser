@@ -57,3 +57,32 @@ def test_align_checks_cameras_side_by_side(monkeypatch):
     assert by_id["B"].start_utc == 1000.5 and by_id["B"].source == "gps+audio"
     assert by_id["C"].start_utc == 1000.0 and by_id["C"].source == "gps"
     assert by_id["D"].start_utc == 999.75
+
+
+def test_agreed_lag_needs_most_clear_windows_to_agree():
+    from videobrowser.sync import agreed_lag
+
+    clear = [(-1.62, 0.6, 0.05), (-1.6, 0.3, 0.1), (-1.62, 0.2, 0.1)]
+    muddy = [(1.3, 0.06, 0.05), (-2.9, 0.05, 0.05)]
+    assert abs(agreed_lag(clear + muddy) + 1.62) < 1e-9
+    # Two clear windows are not enough, and a split vote decides nothing.
+    assert agreed_lag(clear[:2] + muddy) is None
+    split = clear + [(0.8, 0.5, 0.1), (0.8, 0.4, 0.1), (0.82, 0.3, 0.1)]
+    assert agreed_lag(split) is None
+
+
+def test_audio_offset_searches_wider_when_the_narrow_match_fails(monkeypatch):
+    import videobrowser.sync as sync
+
+    calls = []
+
+    def window(reference, other, u0, length, search_s):
+        calls.append(search_s)
+        if search_s == sync.AUDIO_SEARCH_S:
+            return sync.AUDIO_SEARCH_S, 0.5, 0.1  # peak on the edge: further out
+        return -1.6, 0.4, 0.1
+
+    monkeypatch.setattr(sync, "_window_lag", window)
+    lag = sync.audio_offset(_clock("A", 0.0, 900.0), _clock("B", 0.0, 900.0))
+    assert lag == -1.6
+    assert calls[0] == sync.AUDIO_SEARCH_S and set(calls[1:]) == {sync.AUDIO_WIDE_S}
