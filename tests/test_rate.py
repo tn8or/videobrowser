@@ -564,3 +564,17 @@ def test_a_piece_cut_anew_for_each_short_shows_once(tmp_path):
     [m] = [m for m in list_moments(db) if m["key"] == key]
     assert len(m["files"]) == 1
     db.close()
+
+
+def test_two_cameras_with_one_piece_name_and_start_both_show(tmp_path):
+    db = RatingsDB.open(tmp_path / "r.sqlite")
+    one, two = tmp_path / "action-16", tmp_path / "kurver-01"
+    one.mkdir()
+    two.mkdir()
+    a, b = one / "04a_125621_action_front.mp4", two / "04b_125621_action_front.mp4"
+    a.write_bytes(b"one camera")
+    b.write_bytes(b"another camera")
+    key = db.register(_record(tmp_path, 14.0, "action", [("short", a, 1381.754, "GX1"), ("short", b, 1381.754, "GX2")]))
+    [m] = [m for m in list_moments(db) if m["key"] == key]
+    assert len(m["files"]) == 2
+    db.close()

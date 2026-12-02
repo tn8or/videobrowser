@@ -532,12 +532,13 @@ def _shown_files(files: list[tuple], under: Path | None) -> list[tuple[int, tupl
 
 def _piece_key(f: tuple) -> tuple | None:
     """A short piece cut from the source, by what it shows: its name without
-    the place in its short (``04_`` / ``04b_``) and its start on the day's
-    clock. None for files without a start."""
+    the place in its short (``04_`` / ``04b_``), its start on the day's
+    clock and the recording when known. None for files without a start."""
     start = f[2] if len(f) > 2 else None
     if start is None:
         return None
-    return (re.sub(r"^\d{2}[a-h]?_", "", Path(f[1]).name), round(float(start), 2))
+    shows = f[3] if len(f) > 3 else None  # two cameras' pieces can share a name and start
+    return (re.sub(r"^\d{2}[a-h]?_", "", Path(f[1]).name), round(float(start), 2), shows)
 
 
 def _distinct(files: list[tuple[int, tuple]]) -> list[tuple[int, tuple]]:
