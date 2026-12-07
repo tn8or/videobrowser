@@ -82,7 +82,7 @@ jobs:
           set -euo pipefail
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker pull "$CI_IMAGE"
-          # DinD cannot bind-mount the runner workspace; stream the tree in via tar.
+          # Stream the tree in via tar, so the container never writes to the checkout.
           # Dependencies are baked into the image; only the package is installed
           # here, without network (--no-deps, setuptools from the image).
           tar -C "$PWD" --exclude .git -czf - . | docker run --rm -i \
