@@ -32,9 +32,12 @@ RUN apt-get update \
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-# Optional, e.g. the in-cluster PyPI proxy; not persisted into the image env.
-ARG PIP_INDEX_URL
-ARG PIP_TRUSTED_HOST
+# CI runners have no GPU: take the CPU builds of torch and torchvision first, so
+# the requirements below do not pull PyPI's CUDA runtimes (gigabytes).
+RUN python -m pip install --no-cache-dir -U pip \
+    && python -m pip install --no-cache-dir \
+        --index-url https://download.pytorch.org/whl/cpu \
+        torch torchvision
 
 # Build requirements + dependencies + dev extra, read from pyproject.toml so the
 # list has one source of truth. The package itself is installed per CI run.
@@ -42,6 +45,6 @@ COPY pyproject.toml /tmp/ci-deps/pyproject.toml
 RUN python -c "import tomllib; d = tomllib.load(open('/tmp/ci-deps/pyproject.toml', 'rb')); p = d['project']; print('\n'.join(d['build-system']['requires'] + p['dependencies'] + p['optional-dependencies']['dev']))" \
         > /tmp/ci-deps/requirements.txt \
     && cat /tmp/ci-deps/requirements.txt \
-    && python -m pip install --no-cache-dir -U pip \
     && python -m pip install --no-cache-dir -r /tmp/ci-deps/requirements.txt \
+    && python -c "import torch; assert torch.version.cuda is None, torch.__version__" \
     && rm -rf /tmp/ci-deps
