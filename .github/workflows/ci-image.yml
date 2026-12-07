@@ -20,7 +20,7 @@ concurrency:
 jobs:
   build:
     name: Rebuild CI image
-    runs-on: videobrowser
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
