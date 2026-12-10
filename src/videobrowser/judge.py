@@ -47,8 +47,8 @@ EFFORT = "low"
 WORKERS = 4
 # USD per million tokens (input, output), 2026-11 list prices.
 PRICES = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.00, 10.00)}
-# Rough answer size with low effort thinking, for the estimate.
-EST_OUTPUT_TOKENS = 400
+# Answer size with low effort thinking (110-170 seen), for the estimate.
+EST_OUTPUT_TOKENS = 150
 PROMPT_TOKENS = 700
 KEY_FILE = Path.home() / ".videobrowser" / "anthropic_key"
 KIND_ORDER = ("short", "vertical", "horizontal")
@@ -384,8 +384,9 @@ def run(db, client, model: str, items: list[Todo], workers: int = WORKERS, budge
 
 def answers(conn: sqlite3.Connection, model: str | None = None) -> dict[str, dict]:
     """clip_key -> answer of the current prompt. *model*: that model's
-    answers; None: the best model that judged each moment (Sonnet over
-    Haiku)."""
+    answers; None: the model in use (``model_in_use``). One model only:
+    two models score on their own scales, so mixing them would make "which
+    model judged it" an input."""
     try:
         rows = conn.execute(
             "SELECT clip_key, model, answer FROM judgments WHERE prompt_version = ? AND answer IS NOT NULL",
@@ -393,15 +394,21 @@ def answers(conn: sqlite3.Connection, model: str | None = None) -> dict[str, dic
         ).fetchall()
     except sqlite3.OperationalError:  # no judgments table yet
         return {}
-    rank = {m: i for i, m in enumerate(MODELS)}  # later in MODELS wins
-    best: dict[str, tuple[int, dict]] = {}
-    for key, m, text in rows:
-        if model is not None and m != model:
-            continue
-        r = rank.get(m, -1)
-        if key not in best or r > best[key][0]:
-            best[key] = (r, {**json.loads(text), "model": m})
-    return {k: v for k, (_, v) in best.items()}
+    if model is None:
+        counts: dict[str, int] = {}
+        for _, m, _ in rows:
+            counts[m] = counts.get(m, 0) + 1
+        model = model_in_use(counts)
+    return {key: {**json.loads(text), "model": m} for key, m, text in rows if m == model}
+
+
+def model_in_use(counts: dict[str, int]) -> str | None:
+    """The model whose answers count: the one that judged the most moments,
+    the later in ``MODELS`` (Sonnet) on a tie."""
+    if not counts:
+        return None
+    rank = {m: i for i, m in enumerate(MODELS)}
+    return max(counts, key=lambda m: (counts[m], rank.get(m, -1)))
 
 
 def features_of(answer: dict) -> dict[str, float]:

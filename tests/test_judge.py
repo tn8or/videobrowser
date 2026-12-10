@@ -121,7 +121,7 @@ def test_failures_are_stored_not_raised(tmp_path):
     assert len(judge.todo(db, "claude-haiku-5-5")[0]) == 1  # tried again next run
 
 
-def test_answers_prefer_sonnet():
+def test_answers_come_from_one_model():
     import sqlite3
 
     conn = sqlite3.connect(":memory:")
@@ -131,8 +131,14 @@ def test_answers_prefer_sonnet():
             "INSERT INTO judgments(clip_key, model, prompt_version, answer, judged_at) VALUES (?, ?, ?, ?, 'x')",
             ("k", model, judge.PROMPT_VERSION, json.dumps(_answer(score))),
         )
-    assert judge.answers(conn)["k"]["score"] == 9
+    assert judge.answers(conn)["k"]["score"] == 9  # a tie: Sonnet
     assert judge.answers(conn, "claude-haiku-5-5")["k"]["score"] == 2
+    conn.execute(
+        "INSERT INTO judgments(clip_key, model, prompt_version, answer, judged_at) VALUES (?, ?, ?, ?, 'x')",
+        ("k2", "claude-haiku-5-5", judge.PROMPT_VERSION, json.dumps(_answer(4))),
+    )
+    # Haiku judged more: its answers only, never a mix of the two.
+    assert {k: a["score"] for k, a in judge.answers(conn).items()} == {"k": 2, "k2": 4}
     assert judge.answers(sqlite3.connect(":memory:")) == {}
 
 
