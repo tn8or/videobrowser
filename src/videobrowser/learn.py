@@ -41,6 +41,9 @@ from datetime import datetime, timezone
 
 import numpy as np
 
+from videobrowser.judge import FEATURES as JUDGE_FEATURES
+from videobrowser.judge import answers as judge_answers
+from videobrowser.judge import attach as judge_attach
 from videobrowser.pictures import LOOKS, unpack
 from videobrowser.ratings import RatingsDB
 
@@ -83,7 +86,13 @@ KNN_K = 15
 KNN_TAU = 0.02
 KNN_MIN = 20  # voted moments with a picture before it counts
 KNN_PRIOR = 2.0  # pseudo-votes at the overall up rate, so few neighbours say little
-_NUMERIC = frozenset((*NUMERIC, *LOOK_NAMES, LIKED))
+# What Claude saw in a few frames of the moment (``judge.py``): its score
+# and fixed yes/no labels. Same half-the-votes rule as the looks.
+JUDGE_NAMES = JUDGE_FEATURES
+USE_JUDGE = True
+_NUMERIC = frozenset((*NUMERIC, *LOOK_NAMES, LIKED, *JUDGE_NAMES))
+# Inputs that join the model only once half the votes carry them.
+_HALF_RULE = (*LOOK_NAMES, LIKED, *JUDGE_NAMES)
 FLAGS: tuple[str, ...] = ()  # was ("kneepuck", "red_lamp", "gopro_gps")
 USE_MISSING_FLAGS = False
 USE_CATEGORIES = False  # theme, pace, camera, event type
@@ -102,6 +111,9 @@ NAMES = {
     "look_kerb": "looks like kerbs beside the bike", "look_offtrack": "looks like grass or gravel",
     "look_cockpit": "looks like the dash fills the view", "look_sharp": "looks sharp and well lit",
     LIKED: "looks like moments you voted up",
+    "judge_score": "Claude's score of the frames", "judge_rider_close": "Claude: a rider close by",
+    "judge_overtake": "Claude: a pass", "judge_deep_lean": "Claude: deep lean",
+    "judge_incident": "Claude: a crash, slide or run wide", "judge_nothing_happening": "Claude: nothing happening",
 }
 
 
@@ -110,7 +122,7 @@ def vectorize(features: dict) -> dict[str, float]:
     missing one gets a ``missing:`` flag instead), yes/no as 0/1, and one
     flag per theme, pace, camera and event type."""
     out: dict[str, float] = {}
-    for name in (*NUMERIC, *LOOK_NAMES):
+    for name in (*NUMERIC, *LOOK_NAMES, *(JUDGE_NAMES if USE_JUDGE else ())):
         value = features.get(name)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
             out[name] = float(value)
@@ -378,7 +390,7 @@ def training_rows(db: RatingsDB) -> tuple[list[dict], np.ndarray, np.ndarray, li
     """``training_set`` plus each moment's quick tags."""
     rows = db.conn.execute(
         """
-        SELECT c.features, c.date_label, v.vote, v.tags FROM clips c
+        SELECT c.clip_key, c.features, c.date_label, v.vote, v.tags FROM clips c
         JOIN (
             SELECT clip_key, vote, tags, inherited_from, ROW_NUMBER() OVER (
                 PARTITION BY clip_key ORDER BY voted_at DESC, id DESC
@@ -387,9 +399,10 @@ def training_rows(db: RatingsDB) -> tuple[list[dict], np.ndarray, np.ndarray, li
         WHERE v.vote != 0 AND v.inherited_from IS NULL
         """
     ).fetchall()
+    judged = judge_answers(db.conn)
     feats, labels, weights, days, tag_sets = [], [], [], [], []
     for row in rows:
-        feats.append(json.loads(row["features"] or "{}"))
+        feats.append(judge_attach(json.loads(row["features"] or "{}"), judged.get(row["clip_key"])))
         days.append(row["date_label"])
         labels.append(1.0 if row["vote"] > 0 else 0.0)
         tags = json.loads(row["tags"] or "[]")
@@ -417,13 +430,18 @@ def comparison_set(db: RatingsDB) -> list[Comparison]:
     """Every comparison of two known moments (``ratings.compare``)."""
     rows = db.conn.execute(
         """
-        SELECT ca.features AS fa, cb.features AS fb, ca.date_label AS da, cb.date_label AS dbb, x.result
+        SELECT x.a, x.b, ca.features AS fa, cb.features AS fb, ca.date_label AS da, cb.date_label AS dbb, x.result
         FROM comparisons x JOIN clips ca ON ca.clip_key = x.a JOIN clips cb ON cb.clip_key = x.b
         ORDER BY x.compared_at, x.id
         """
     ).fetchall()
+    judged = judge_answers(db.conn)
     return [
-        Comparison(json.loads(r["fa"] or "{}"), json.loads(r["fb"] or "{}"), int(r["result"]), (r["da"], r["dbb"]))
+        Comparison(
+            judge_attach(json.loads(r["fa"] or "{}"), judged.get(r["a"])),
+            judge_attach(json.loads(r["fb"] or "{}"), judged.get(r["b"])),
+            int(r["result"]), (r["da"], r["dbb"]),
+        )
         for r in rows
     ]
 
@@ -453,7 +471,7 @@ def fit(
     # they would mostly stand for "the days that have pictures".
     names = [
         n for n in names
-        if n not in (*LOOK_NAMES, LIKED) or 2 * sum(1 for v in vecs if n in v) >= len(vecs)
+        if n not in _HALF_RULE or 2 * sum(1 for v in vecs if n in v) >= len(vecs)
     ]
     if LIKED not in names:
         refs = None
@@ -598,8 +616,9 @@ def use(db: RatingsDB, version: int) -> None:
         (str(version),),
     )
     model = Model.from_json(json.loads(row["weights"]))
+    judged = judge_answers(db.conn)
     updates = [
-        (model.predict(json.loads(r["features"] or "{}")), version, r["clip_key"])
+        (model.predict(judge_attach(json.loads(r["features"] or "{}"), judged.get(r["clip_key"]))), version, r["clip_key"])
         for r in db.conn.execute("SELECT clip_key, features FROM clips")
     ]
     db.conn.executemany("UPDATE clips SET model_score = ?, model_version = ? WHERE clip_key = ?", updates)
