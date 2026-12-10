@@ -495,6 +495,22 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--list", action="store_true", help="List the trained models and stop")
     train.add_argument("--use", type=int, metavar="VERSION", help="Go back to an earlier model instead of training")
 
+    judge_p = sub.add_parser(
+        "judge", help="Have Claude look at a few frames of each moment and score it (a learned-score input)"
+    )
+    judge_p.add_argument("--model", default=None, help="claude-haiku-5-5 (default) or claude-sonnet-5-5")
+    judge_p.add_argument("--dry-run", action="store_true", help="Read a few moments' frames and print the cost; call nothing")
+    judge_p.add_argument("--voted", action="store_true", help="Only moments you voted on")
+    judge_p.add_argument("--date", action="append", default=[], metavar="YYYY-MM-DD", help="Only this day (repeatable)")
+    judge_p.add_argument("--limit", type=int, default=0, help="Judge at most this many moments")
+    judge_p.add_argument("--budget", type=float, default=5.0, metavar="USD", help="Stop once this run has spent this much (default 5)")
+    judge_p.add_argument("--workers", type=int, default=4, help="Calls at a time")
+    judge_p.add_argument("--force", action="store_true", help="Judge again moments that already have an answer")
+    judge_p.add_argument(
+        "--evaluate", action="store_true",
+        help="Call nothing: how well the answers predict your votes, and the learned score with and without them",
+    )
+
     ratings_p = sub.add_parser("ratings", help="The ratings database")
     ratings_p.add_argument("action", choices=("stats", "sync"))
     ratings_p.add_argument(
@@ -1249,6 +1265,47 @@ def train_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+def judge_cmd(args: argparse.Namespace) -> int:
+    from videobrowser import judge
+    from videobrowser.ratings import RatingsDB
+
+    model = args.model or judge.DEFAULT_MODEL
+    db = RatingsDB.open()
+    try:
+        if args.evaluate:
+            for line in judge.evaluate(db, args.model):
+                print(line)
+            return 0
+        items, missing = judge.todo(db, model, voted_only=args.voted, days=args.date or None, force=args.force)
+        if args.limit > 0:
+            items = items[: args.limit]
+        est = judge.estimate(items, model)
+        voted = sum(1 for i in items if i.voted)
+        print(
+            f"judge: {len(items)} moment(s) to judge with {model} ({voted} voted), "
+            f"{missing} without a file on this machine skipped"
+        )
+        print(
+            f"judge: about {est['input_tokens_each']} input + {est['output_tokens_each']} output tokens each, "
+            f"about ${est['usd']:.2f} in all"
+        )
+        if args.dry_run or not items:
+            return 0
+        try:
+            client = judge.make_client()
+        except RuntimeError as exc:
+            print(f"judge: {exc}", file=sys.stderr)
+            return 1
+        result = judge.run(db, client, model, items, workers=args.workers, budget_usd=args.budget)
+        print(
+            f"judge: {result['judged']} judged, {result['failed']} failed, "
+            f"{result['input_tokens']} + {result['output_tokens']} tokens, ${result['usd']:.3f}"
+        )
+    finally:
+        db.close()
+    return 0
+
+
 def ratings_cmd(args: argparse.Namespace) -> int:
     from videobrowser.ratings import RatingsDB
 
@@ -1345,5 +1402,7 @@ def main(argv: list[str] | None = None) -> int:
         return ratings_cmd(args)
     if args.cmd == "train":
         return train_cmd(args)
+    if args.cmd == "judge":
+        return judge_cmd(args)
     parser.error(f"unknown command {args.cmd}")
     return 2

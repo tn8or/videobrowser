@@ -37,6 +37,8 @@ fetch = ["playwright>=1.44.0"]
 # PyAV seeks all-intra files (ProRes) to one frame a second instead of
 # reading them whole.
 pictures = ["open_clip_torch>=2.24", "av>=12"]
+# The clip judge (``judge.py``): Claude scores a few frames of each moment.
+judge = ["anthropic>=2.19"]
 
 [project.scripts]
 videobrowser = "videobrowser.cli:main"
