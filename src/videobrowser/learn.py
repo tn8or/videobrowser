@@ -386,8 +386,11 @@ def training_set(db: RatingsDB) -> tuple[list[dict], np.ndarray, np.ndarray, lis
     return feats, y, w, days
 
 
-def training_rows(db: RatingsDB) -> tuple[list[dict], np.ndarray, np.ndarray, list[str], list[set]]:
-    """``training_set`` plus each moment's quick tags."""
+def training_rows(
+    db: RatingsDB, judge_model: str | None = None
+) -> tuple[list[dict], np.ndarray, np.ndarray, list[str], list[set]]:
+    """``training_set`` plus each moment's quick tags. *judge_model*: whose
+    clip judge answers to attach (None: the model in use, ``judge.answers``)."""
     rows = db.conn.execute(
         """
         SELECT c.clip_key, c.features, c.date_label, v.vote, v.tags FROM clips c
@@ -399,7 +402,7 @@ def training_rows(db: RatingsDB) -> tuple[list[dict], np.ndarray, np.ndarray, li
         WHERE v.vote != 0 AND v.inherited_from IS NULL
         """
     ).fetchall()
-    judged = judge_answers(db.conn)
+    judged = judge_answers(db.conn, judge_model)
     feats, labels, weights, days, tag_sets = [], [], [], [], []
     for row in rows:
         feats.append(judge_attach(json.loads(row["features"] or "{}"), judged.get(row["clip_key"])))
@@ -426,7 +429,7 @@ class Comparison:
         return {1: 1.0, -1: 0.0}.get(self.result, 0.5)
 
 
-def comparison_set(db: RatingsDB) -> list[Comparison]:
+def comparison_set(db: RatingsDB, judge_model: str | None = None) -> list[Comparison]:
     """Every comparison of two known moments (``ratings.compare``)."""
     rows = db.conn.execute(
         """
@@ -435,7 +438,7 @@ def comparison_set(db: RatingsDB) -> list[Comparison]:
         ORDER BY x.compared_at, x.id
         """
     ).fetchall()
-    judged = judge_answers(db.conn)
+    judged = judge_answers(db.conn, judge_model)
     return [
         Comparison(
             judge_attach(json.loads(r["fa"] or "{}"), judged.get(r["a"])),

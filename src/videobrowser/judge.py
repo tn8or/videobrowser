@@ -438,8 +438,8 @@ def evaluate(db, model: str | None = None) -> list[str]:
     from videobrowser import learn
 
     judged = answers(db.conn, model)
-    feats, y, w, days, tags = learn.training_rows(db)
-    pairs = learn.comparison_set(db)
+    feats, y, w, days, tags = learn.training_rows(db, model)
+    pairs = learn.comparison_set(db, model)
     has = np.array([bool(f.get("judge_score") is not None) for f in feats])
     lines = [f"{int(has.sum())} of {len(y)} voted moments judged ({len(judged)} moments in all)"]
     if has.sum() >= 10:
