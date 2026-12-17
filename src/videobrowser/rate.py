@@ -121,6 +121,9 @@ def list_moments(
     under = under.resolve() if under is not None else None
     tagset = _tagset(db)
     copied = db.copies()
+    from videobrowser.judge import answers as judge_answers
+
+    judged = judge_answers(db.conn)
     out = []
     for row in rows:
         if row["recording_id"] in copied:  # the same footage is shown from its original
@@ -150,6 +153,7 @@ def list_moments(
                 "tags": json.loads(row["tags"] or "[]"),
                 "explore": any(str(w).startswith("explore:") for w in json.loads(row["why"] or "[]")),
                 "guess": _guess(tagset, row["features"]),
+                "judge": _judge_view(judged.get(row["clip_key"])),
                 "files": [
                     {
                         "n": i, "kind": kind, "name": Path(path).name, "start": start,
@@ -208,6 +212,18 @@ def _tagset(db: RatingsDB):
     except (ValueError, KeyError, sqlite3.Error):
         return None
     return found[1].tagset if found else None
+
+
+def _judge_view(answer: dict | None) -> dict | None:
+    """What the clip judge (``judge.py``) said, for the page."""
+    if not answer:
+        return None
+    from videobrowser.judge import LABELS
+
+    return {
+        "score": answer.get("score"), "kind": answer.get("kind"), "reason": answer.get("reason"),
+        "model": answer.get("model"), "labels": [n.replace("_", " ") for n in LABELS if answer.get(n)],
+    }
 
 
 def _guess(tagset, features: str | None) -> dict[str, float]:
@@ -1299,6 +1315,15 @@ function show() {
   for (const [t, p] of Object.entries(m.guess || {})) {
     const li = document.createElement('li');
     li.textContent = `probably ${t} ${(p * 100).toFixed(0)}% (picture)`;
+    $('why').appendChild(li);
+  }
+  // What Claude saw in a few frames of the clip (videobrowser judge).
+  if (m.judge) {
+    const li = document.createElement('li');
+    const j = m.judge;
+    li.textContent = `Claude: ${j.score}/10 ${(j.kind || '').replace(/_/g, ' ')}` +
+      (j.labels && j.labels.length ? ` (${j.labels.join(', ')})` : '') + (j.reason ? ` · ${j.reason}` : '');
+    li.title = j.model || '';
     $('why').appendChild(li);
   }
   // The speed the pace check went by, and where it came from (camera GPS,
