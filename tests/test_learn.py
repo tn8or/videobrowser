@@ -108,6 +108,46 @@ def test_train_needs_enough_votes_both_ways_and_skips_spread_votes(tmp_path):
     db.close()
 
 
+def _judge(db, key, score):
+    from videobrowser import judge
+
+    judge.ensure_table(db.conn)
+    answer = {"score": score, "kind": "other", "reason": "", **{n: False for n in judge.LABELS}}
+    db.conn.execute(
+        "INSERT INTO judgments(clip_key, model, prompt_version, answer, judged_at) VALUES (?, ?, ?, ?, 'x')",
+        (key, judge.DEFAULT_MODEL, judge.PROMPT_VERSION, json.dumps(answer)),
+    )
+
+
+def test_claudes_scores_stand_in_where_nobody_voted(tmp_path):
+    db = _voted_db(tmp_path)
+    voted = db.conn.execute("SELECT clip_key FROM clips LIMIT 1").fetchone()[0]
+    _judge(db, voted, 9)  # your vote wins
+    unseen = db.register(_rec(100, 2, day="2026-08-09"))
+    cleared = db.register(_rec(101, 3, day="2026-08-08"))
+    db.register(_rec(102, 3, day="2026-08-08"))  # neither judged nor voted on
+    _judge(db, unseen, 7)
+    _judge(db, cleared, 0)
+    db.vote(cleared, 1)
+    assert len(learn.judge_labels(db).y) == 1
+    db.vote(cleared, 0)
+    labels = learn.judge_labels(db)
+    assert dict(zip(labels.days, labels.y)) == {"2026-08-09": 0.7, "2026-08-08": 0.0}
+    assert labels.without({"2026-08-09"}).days == ["2026-08-08"]
+    result = learn.train(db)
+    assert result["n"] == 40 and result["labels"] == 2
+    _, model, _ = learn.current(db)
+    assert not set(model.names) & set(learn.JUDGE_NAMES)
+
+
+def test_claudes_scores_move_the_model():
+    feats, y = [{"riders": r % 6} for r in range(24)], np.array([r % 2 for r in range(24)], float)
+    many = [{"riders": r % 6} for r in range(60)]
+    labels = learn.Labels(many, np.array([f["riders"] / 5 for f in many]), ["d"] * 60)
+    gap = lambda m: m.predict({"riders": 5}) - m.predict({"riders": 0})  # noqa: E731
+    assert gap(learn.fit(feats, y, labels=labels)) > gap(learn.fit(feats, y)) + 0.2
+
+
 def test_new_moments_get_the_model_score_and_the_scorer_blends(tmp_path):
     db = _voted_db(tmp_path)
     learn.train(db)

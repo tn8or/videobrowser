@@ -719,12 +719,22 @@ Haiku (`--model claude-haiku-5-5`) is about a twentieth of that. Only one
 model's answers are used, the one that judged the most moments, so stay with
 one. Moments whose files are gone from this machine are skipped.
 
-The learned score gets `judge_score` and one input per label, by the same
-half-the-votes rule as the looks; a moment nobody judged counts as an
-average one, so new moments from `shorts` are scored without it until they
-are judged. The rating page shows what Claude said under "why".
+`train` uses Claude's score as a stand-in vote on every moment you have not
+voted on (8 of 10 counts as 80% up); your own vote always wins. So after a
+track day, `judge` and `train` teach the score without any rating, and a
+short round now and then keeps it to your taste. The score is not an input
+of the model, so `shorts` can rank new moments before they are judged.
+
+Rounds, tag rounds and A vs B on the rating page leave out moments Claude
+gave 0 or 1 (your own crashes and off-track moments are still asked), and
+rounds prefer moments where Claude and the learned score disagree. The other
+orders show everything. The page shows what Claude said under "why".
+
 `--evaluate` prints the raw score's AUC within days (no training) and the
-learned score's AUC on unseen days with and without the judge.
+learned score's AUC on unseen days, trained on your votes alone and with
+Claude's scores added. On 434 votes that was 0.695 and 0.698: the same,
+within the noise. On the 317 voted moments Claude had judged it was 0.618
+and 0.640, and Claude's score alone 0.699.
 
 ### Searching the pictures
 
