@@ -56,6 +56,16 @@ def test_plan_by_threshold_and_theme():
     assert reels.plan(clips, 0.99) == []
 
 
+def test_shorts_never_run_over_and_the_best_of_has_every_theme():
+    clips = [_c(f"{t}{i}", t, 0.9 - i / 100, 10.0) for t in reels.NAMES for i in range(2)]
+    for seconds in (5, 25, 50):
+        made = reels.plan(clips, 0.5, seconds=seconds, per_theme=0)
+        assert all(r.duration <= seconds + 0.001 for r in made)
+        assert {c.theme for c in made[0].clips} == set(reels.NAMES) and made[0].name == "bedste-01"
+    piece = reels._shortened(_c("a", "kurver", 0.9, 10.0), 4.0).piece
+    assert (piece.start, piece.duration) == (3.0, 4.0)
+
+
 def test_piece_is_the_moment_inside_its_file():
     m = {"t_start": 100.0, "t_end": 108.0, "utc_start": 1000.0}
     assert reels._piece(m, {"start": 988.0}, Path("a"), 10, 40.0) == Piece(Path("a"), 12.0, 8.0)

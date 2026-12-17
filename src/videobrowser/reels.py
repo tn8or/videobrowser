@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from videobrowser.cuts import Piece, media_info, render_short
@@ -141,6 +141,12 @@ def candidates(
     return out
 
 
+def _shortened(c: ReelClip, seconds: float) -> ReelClip:
+    """*c* with at most *seconds* of it, from the middle."""
+    cut = c.piece.duration - seconds
+    return c if cut <= 0 else replace(c, piece=Piece(c.piece.path, c.piece.start + cut / 2, seconds))
+
+
 def _fill(clips: list[ReelClip], seconds: float) -> list[list[ReelClip]]:
     out: list[list[ReelClip]] = []
     length = 0.0
@@ -159,7 +165,8 @@ def plan(
 ) -> list[Reel]:
     """The shorts to make from *clips* (best first). *threshold*: 0..1.
     *per_theme*: at most this many per theme, 0 for all. *themes*: only
-    these names."""
+    these names. No clip is longer than *seconds*."""
+    clips = [_shortened(c, seconds) for c in clips]
     by_theme: dict[str, list[ReelClip]] = {name: [] for name in NAMES}
     for c in clips:
         if c.score >= threshold:
@@ -173,7 +180,13 @@ def plan(
     used = {name: found for name, found in by_theme.items() if found}
     if len(used) > 1 and (not themes or BEST in themes):
         turns = [found[i] for i in range(max(map(len, used.values()))) for found in used.values() if i < len(found)]
-        reels.append(Reel(f"{BEST}-01", _fill(turns, seconds)[0]))
+        # Room for every theme's best: an equal share each when they would
+        # not all fit whole.
+        first = turns[: len(used)]
+        if sum(c.piece.duration for c in first) > seconds:
+            turns = [_shortened(c, seconds / len(used)) for c in first]
+        # (The last share may round to a hair over.)
+        reels.append(Reel(f"{BEST}-01", _fill(turns, seconds + 1e-6)[0]))
     for name, found in used.items():
         if themes and name not in themes:
             continue
