@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -496,7 +497,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("bedste", "overhalinger", "taet-paa", "grupper", "kurver", "styrt-og-skred", "blandet"),
         help="Only this theme (repeatable)",
     )
-    reels_p.add_argument("--date", action="append", default=[], metavar="YYYY-MM-DD", help="Only clips from this day (repeatable)")
+    reels_p.add_argument("--date", action="append", default=[], metavar="YYYY[-MM[-DD]]", help="Only clips from this day, month or year (repeatable)")
     reels_p.add_argument("--dry-run", action="store_true", help="List the shorts and their clips; make nothing")
 
     vote = sub.add_parser("vote", help="Vote on the moment a cut file belongs to")
@@ -614,6 +615,9 @@ def reels_cmd(args: argparse.Namespace) -> int:
     if not out.is_dir():
         print(f"no folder {out}", file=sys.stderr)
         return 1
+    if bad := [d for d in args.date if not re.fullmatch(r"\d{4}(-\d{2}){0,2}", d)]:
+        print(f"--date is a year, month or day, like 2026, 2026-08 or 2026-08-15, not {bad[0]}", file=sys.stderr)
+        return 2
     if not 0 <= args.threshold <= 100 or args.seconds <= 0 or args.clip_seconds <= 0:
         print("--threshold is 0-100; --seconds and --clip-seconds must be over 0", file=sys.stderr)
         return 2

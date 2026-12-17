@@ -122,7 +122,7 @@ def candidates(
     out = []
     for m in list_moments(db, under=under):
         score = clip_score(m)
-        if score is None or (days and m["day"] not in days):
+        if score is None or (days and not _on(m["day"], days)):
             continue
         files = [f for f in m["files"] if f["kind"] in KINDS]
         if not files:
@@ -139,6 +139,11 @@ def candidates(
         out.append(ReelClip(m["key"], m["day"], m["utc_start"], theme_of(m), score, piece))
     out.sort(key=lambda c: (-c.score, c.day, c.utc_start, c.key))
     return out
+
+
+def _on(day: str, dates: list[str]) -> bool:
+    """Whether *day* is one of *dates*: days, months or years."""
+    return any(day == d or day.startswith(f"{d}-") for d in dates)
 
 
 def _shortened(c: ReelClip, seconds: float) -> ReelClip:

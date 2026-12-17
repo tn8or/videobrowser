@@ -345,6 +345,7 @@ videobrowser reels -o OUT --dry-run              # what would go in, and how man
 videobrowser reels -o OUT                        # clips scored 50% or more
 videobrowser reels -o OUT --threshold 70         # pickier
 videobrowser reels -o OUT --theme overhalinger --date 2026-08-15
+videobrowser reels -o OUT --date 2026            # a whole year, or a month: 2026-08
 ```
 
 They land in `OUT/reels/over-50/` (one folder per threshold, and one of
