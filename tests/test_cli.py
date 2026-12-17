@@ -15,7 +15,9 @@ def test_export_commands_take_overlay_date_and_force():
     for cmd in ("horizontals", "verticals"):
         args = parse([cmd, "-o", "out", "--date", "2026-08-01", "--no-racebox", "--force"])
         assert args.no_overlay and args.force and args.date == ["2026-08-01"]
-        assert not parse([cmd, "-o", "out"]).no_overlay
+        # The overlay is for the long landscape clips; 9:16 has it on request.
+        assert parse([cmd, "-o", "out"]).no_overlay == (cmd == "verticals")
+    assert not parse(["verticals", "-o", "out", "--overlay"]).no_overlay
     assert parse(["horizontals", "-o", "out"]).stats is None
 
 

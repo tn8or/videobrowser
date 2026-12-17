@@ -192,8 +192,17 @@ def build_parser() -> argparse.ArgumentParser:
             "--no-racebox",
             dest="no_overlay",
             action="store_true",
-            help="No overlays at all (RaceBox, telemetry, date/time)",
+            default=name == "verticals",
+            help="No overlays at all (RaceBox, telemetry, date/time)"
+            + ("; the default" if name == "verticals" else ""),
         )
+        if name == "verticals":
+            cmd.add_argument(
+                "--overlay",
+                dest="no_overlay",
+                action="store_false",
+                help="Put the telemetry overlay on the clips (shorts and reels made from them get it too)",
+            )
         cmd.add_argument("--force", action="store_true", help="Cut clips again even if the file exists")
         cmd.add_argument(
             "--min-score",
