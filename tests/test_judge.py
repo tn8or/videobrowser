@@ -100,15 +100,18 @@ def test_run_stores_answers_once_and_learn_sees_them(tmp_path):
     assert learn.vectorize(feats[0])["judge_score"] == 0.8
 
 
-def test_budget_stops_new_calls(tmp_path):
+def test_budget_is_not_exceeded_by_queued_calls(tmp_path):
     db = RatingsDB.open(tmp_path / "r.sqlite")
-    for i in range(10):
-        db.register(_rec(i, "2026-08-01", _video(tmp_path / f"{i}.mp4", seconds=0.5)))
+    video = _video(tmp_path / "a.mp4", seconds=0.5)
+    for i in range(20):
+        db.register(_rec(i, "2026-08-01", video))
     items, _ = judge.todo(db, "claude-sonnet-5-5")
-    fake = SimpleNamespace(messages=FakeMessages(_answer()))
-    # Each call is $0.007 with Sonnet prices: stops soon after $0.01.
-    judge.run(db, fake, "claude-sonnet-5-5", items, workers=1, budget_usd=0.01, log=lambda *_: None)
-    assert len(fake.messages.calls) < 10
+    # Each call is $0.007 with Sonnet prices.
+    for budget in (0.05, 0.02):
+        fake = SimpleNamespace(messages=FakeMessages(_answer()))
+        result = judge.run(db, fake, "claude-sonnet-5-5", items, workers=4, budget_usd=budget, log=lambda *_: None)
+        assert 0 < len(fake.messages.calls) < 20
+        assert result["usd"] <= budget
 
 
 def test_failures_are_stored_not_raised(tmp_path):

@@ -503,7 +503,7 @@ def build_parser() -> argparse.ArgumentParser:
     judge_p.add_argument("--voted", action="store_true", help="Only moments you voted on")
     judge_p.add_argument("--date", action="append", default=[], metavar="YYYY-MM-DD", help="Only this day (repeatable)")
     judge_p.add_argument("--limit", type=int, default=0, help="Judge at most this many moments")
-    judge_p.add_argument("--budget", type=float, default=5.0, metavar="USD", help="Stop once this run has spent this much (default 5)")
+    judge_p.add_argument("--budget", type=float, default=5.0, metavar="USD", help="Stop before this run spends more than this (default 5)")
     judge_p.add_argument("--workers", type=int, default=4, help="Calls at a time")
     judge_p.add_argument("--force", action="store_true", help="Judge again moments that already have an answer")
     judge_p.add_argument(

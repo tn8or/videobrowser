@@ -50,6 +50,9 @@ PRICES = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.00, 10.00)}
 # Answer size with low effort thinking (110-170 seen), for the estimate.
 EST_OUTPUT_TOKENS = 150
 PROMPT_TOKENS = 700
+# (input, output) tokens the budget sets aside for a call that has not
+# answered yet, a little over the most seen (2289, 570).
+RESERVE_TOKENS = (2500, 600)
 KEY_FILE = Path.home() / ".videobrowser" / "anthropic_key"
 KIND_ORDER = ("short", "vertical", "horizontal")
 
@@ -340,20 +343,29 @@ def judge_one(client, model: str, item: Todo) -> tuple:
 
 
 def run(db, client, model: str, items: list[Todo], workers: int = WORKERS, budget_usd: float | None = None, log=print) -> dict:
-    """Judge *items*, storing each answer as it comes. Stops starting new
-    calls once the spend passes *budget_usd*."""
+    """Judge *items*, storing each answer as it comes. A call is only
+    started when *budget_usd* has room for it and for every call still
+    running, each at ``RESERVE_TOKENS`` (or the dearest so far)."""
     ensure_table(db.conn)
     price_in, price_out = PRICES.get(model, PRICES["claude-sonnet-5-5"])
     spent = 0.0
+    reserve = (RESERVE_TOKENS[0] * price_in + RESERVE_TOKENS[1] * price_out) / 1e6
     done = failed = 0
     tokens_in = tokens_out = 0
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         pending = iter(items)
         futures = []
-        for item in pending:
-            futures.append(pool.submit(judge_one, client, model, item))
-            if len(futures) >= workers * 4:
-                break
+
+        def fill() -> None:
+            while len(futures) < max(1, workers) * 4:
+                if budget_usd is not None and spent + (len(futures) + 1) * reserve > budget_usd:
+                    return
+                item = next(pending, None)
+                if item is None:
+                    return
+                futures.append(pool.submit(judge_one, client, model, item))
+
+        fill()
         while futures:
             row = futures.pop(0).result()
             db.conn.execute(
@@ -370,6 +382,7 @@ def run(db, client, model: str, items: list[Todo], workers: int = WORKERS, budge
             tokens_in += row[7] or 0
             tokens_out += row[8] or 0
             spent = (tokens_in * price_in + tokens_out * price_out) / 1e6
+            reserve = max(reserve, ((row[7] or 0) * price_in + (row[8] or 0) * price_out) / 1e6)
             if row[5] is not None:
                 done += 1
             else:
@@ -377,10 +390,9 @@ def run(db, client, model: str, items: list[Todo], workers: int = WORKERS, budge
                 log(f"judge: {row[0]} failed: {row[6]}")
             if (done + failed) % 25 == 0:
                 log(f"judge: {done + failed}/{len(items)} done, ${spent:.3f} so far")
-            if budget_usd is None or spent < budget_usd:
-                nxt = next(pending, None)
-                if nxt is not None:
-                    futures.append(pool.submit(judge_one, client, model, nxt))
+            fill()
+    if done + failed < len(items):
+        log(f"judge: stopped at the ${budget_usd:g} budget, {len(items) - done - failed} moment(s) left")
     return {"judged": done, "failed": failed, "input_tokens": tokens_in, "output_tokens": tokens_out, "usd": round(spent, 4)}
 
 

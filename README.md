@@ -713,7 +713,7 @@ The key comes from `ANTHROPIC_API_KEY` or the file
 
 Answers are kept in the ratings database (table `judgments`) per moment,
 model and prompt version, so a moment is judged once and a rescan keeps the
-answer. `--budget` (default $5) stops a run once it has spent that much.
+answer. `--budget` (default $5) stops a run before it spends more than that.
 With Haiku a moment costs about $0.0004, so every moment is well under $1;
 Sonnet is about 20 times that. Moments whose files are gone from this
 machine are skipped.
