@@ -15,6 +15,9 @@ The theme is what Claude saw (its ``kind``), else the one the detector gave
 the moment. A theme with a single clip goes into "blandet". "bedste" is one
 short with the best clip of each theme in turn; its clips are also in their
 own theme's shorts.
+
+Every short has a caption (``captions.py``). ``--clip`` makes one short of
+clips picked by hand instead, in ``OUT/reels/udvalgt/``.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from videobrowser.captions import caption_for, draw
 from videobrowser.cuts import Piece, media_info, render_short
 from videobrowser.ratings import BAD_PICTURE, PADDOCK, UPSIDE_DOWN, WRONG_CAMERA, RatingsDB
 
@@ -37,6 +41,7 @@ DEFAULT_CLIP_SECONDS = 10.0
 MIN_FILL = 0.5
 BEST = "bedste"
 MIXED = "blandet"
+PICKED = "udvalgt"
 # Claude's kinds and the detector's themes -> the short's name.
 THEMES = {
     "overtaking": "overhalinger", "being_overtaken": "overhalinger",
@@ -70,6 +75,7 @@ class ReelClip:
 class Reel:
     name: str
     clips: list[ReelClip]
+    caption: str = ""
 
     @property
     def duration(self) -> float:
@@ -214,17 +220,60 @@ def _is_hdr(path: Path) -> bool:
 def describe(reel: Reel) -> list[str]:
     return [
         f"{reel.name}: {len(reel.clips)} clips, {reel.duration:.0f} s",
-        *(f"  {c.score:.0%}  {c.day}  {c.piece.path.name}" for c in reel.clips),
+        *([f"  \"{reel.caption}\""] if reel.caption else []),
+        *(f"  {c.score:.0%}  {c.day}  {c.key[:8]}  {c.piece.path.name}" for c in reel.clips),
     ]
+
+
+def pick(clips: list[ReelClip], keys: list[str], seconds: float, name: str) -> Reel:
+    """One short of the clips with these *keys* (or their first letters), in
+    that order. Too long together, they share *seconds* equally."""
+    chosen = []
+    for key in keys:
+        found = [c for c in clips if c.key.startswith(key)]
+        if len(found) != 1:
+            raise ValueError(f"{len(found) or 'no'} scored clips start with {key}")
+        chosen += found
+    if sum(c.piece.duration for c in chosen) > seconds:
+        chosen = [_shortened(c, seconds / len(chosen)) for c in chosen]
+    return Reel(name, chosen)
+
+
+def _render(reel: Reel, folder: Path) -> Path:
+    part = folder / f".{reel.name}.part.mp4"
+    text = folder / f".{reel.name}.part.png"
+    try:
+        render_short([c.piece for c in reel.clips], part, draw(reel.caption, text) if reel.caption else None)
+    finally:
+        text.unlink(missing_ok=True)
+    return part.replace(folder / f"{reel.name}.mp4")
 
 
 def build(
     db: RatingsDB, out: Path, threshold: float = 0.5, seconds: float = DEFAULT_SECONDS,
     per_theme: int = DEFAULT_PER_THEME, themes: list[str] | None = None, days: list[str] | None = None,
     clip_seconds: float = DEFAULT_CLIP_SECONDS, dry_run: bool = False, log=print,
+    captions: list[str] | None = None, picked: list[str] | None = None, name: str = PICKED,
 ) -> list[Path]:
-    """Make the shorts; returns the files written."""
+    """Make the shorts; returns the files written. *captions*: instead of
+    the suggestions, None for those and [] for no text. *picked*: one short
+    *name* of these clips, whatever their score."""
     found = candidates(db, out, days, clip_seconds)
+    if picked:
+        reel = pick(found, picked, seconds, name)
+        reel.caption = captions[0] if captions else ""
+        for line in describe(reel):
+            log(line)
+        for c in reel.clips:
+            if _is_hdr(c.piece.path):
+                log(f"{c.key[:8]} is HDR: its colours will look washed out")
+        if dry_run:
+            return []
+        folder = out / "reels" / PICKED
+        folder.mkdir(parents=True, exist_ok=True)
+        made = _render(reel, folder)
+        log(f"in {folder}")
+        return [made]
     steps = sorted({0.4, 0.5, 0.6, 0.7, 0.8, threshold})
     log("clips at or over: " + ", ".join(f"{t:.0%}: {sum(c.score >= t for c in found)}" for t in steps))
     hdr = {c.key for c in found if c.score >= threshold and _is_hdr(c.piece.path)}
@@ -234,6 +283,10 @@ def build(
     if not reels:
         log("no clips to make a short of; try a lower --threshold")
         return []
+    if captions != []:
+        for r in reels:
+            theme, _, i = r.name.rpartition("-")
+            r.caption = caption_for(theme, int(i) - 1, captions)
     lines = [line for r in reels for line in describe(r)]
     if dry_run:
         for line in lines:
@@ -245,9 +298,7 @@ def build(
     folder.mkdir(parents=True, exist_ok=True)
     written = []
     for r in reels:
-        part = folder / f".{r.name}.part.mp4"
-        render_short([c.piece for c in r.clips], part)
-        written.append(part.replace(folder / f"{r.name}.mp4"))
+        written.append(_render(r, folder))
         log(f"{r.name}.mp4  {len(r.clips)} clips, {r.duration:.0f} s")
     # An earlier run's shorts that this one has no counterpart for.
     ours = re.compile(rf"({'|'.join([BEST, *NAMES])})-\d{{2,}}\.mp4")

@@ -102,8 +102,11 @@ def _common_fps(infos: list[MediaInfo]) -> Fraction:
     return max(counts, key=lambda f: counts[f])
 
 
-def render_command(pieces: list[Piece], infos: list[MediaInfo], dest: Path, encoder: list[str]) -> list[str]:
-    """The ffmpeg command for ``render_short`` (one input per piece)."""
+def render_command(
+    pieces: list[Piece], infos: list[MediaInfo], dest: Path, encoder: list[str], over: Path | None = None,
+) -> list[str]:
+    """The ffmpeg command for ``render_short`` (one input per piece, then
+    *over*)."""
     fps = _common_fps(infos)
     cmd = ["ffmpeg", "-hide_banner", "-y", "-loglevel", "error"]
     parts: list[str] = []
@@ -126,16 +129,22 @@ def render_command(pieces: list[Piece], infos: list[MediaInfo], dest: Path, enco
             f"afade=t=in:d={fade:.3f},afade=t=out:st={max(0.0, piece.duration - fade):.3f}:d={fade:.3f}[a{i}]"
         )
     joined = "".join(f"[v{i}][a{i}]" for i in range(len(pieces)))
-    parts.append(f"{joined}concat=n={len(pieces)}:v=1:a=1[v][a]")
+    if over is None:
+        parts.append(f"{joined}concat=n={len(pieces)}:v=1:a=1[v][a]")
+    else:
+        cmd += ["-i", str(over)]
+        parts.append(f"{joined}concat=n={len(pieces)}:v=1:a=1[bare][a]")
+        parts.append(f"[bare][{len(pieces)}:v]overlay=0:0[v]")  # a still stays to the end
     cmd += ["-filter_complex", ";".join(parts), "-map", "[v]", "-map", "[a]"]
     cmd += [*encoder, "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", str(AUDIO_RATE)]
     cmd += ["-movflags", "+faststart", str(dest)]
     return cmd
 
 
-def render_short(pieces: list[Piece], dest: Path) -> Path:
+def render_short(pieces: list[Piece], dest: Path, over: Path | None = None) -> Path:
     """One 9:16 .mp4 of *pieces* (see the module docstring), NVENC when the
-    machine has it. Pieces running past their file's end are shortened."""
+    machine has it. Pieces running past their file's end are shortened.
+    *over*: a see-through 1080x1920 picture laid on top the whole way."""
     infos = [media_info(p.path) for p in pieces]
     kept: list[tuple[Piece, MediaInfo]] = []
     for piece, info in zip(pieces, infos):
@@ -147,7 +156,7 @@ def render_short(pieces: list[Piece], dest: Path) -> Path:
         raise RuntimeError("no piece left to render")
     last: Exception | None = None
     for encoder in _ENCODERS:
-        cmd = render_command([p for p, _ in kept], [i for _, i in kept], dest, encoder)
+        cmd = render_command([p for p, _ in kept], [i for _, i in kept], dest, encoder, over)
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode == 0:
             return dest

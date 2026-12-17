@@ -1,10 +1,12 @@
+import json
 import os
 import subprocess
 from pathlib import Path
 
+import cv2
 import pytest
 
-from videobrowser import reels
+from videobrowser import captions, reels
 from videobrowser.cuts import Piece
 from videobrowser.ratings import ClipRecord, RatingsDB
 
@@ -66,6 +68,35 @@ def test_shorts_never_run_over_and_the_best_of_has_every_theme():
     assert (piece.start, piece.duration) == (3.0, 4.0)
 
 
+def test_picked_clips_keep_their_order_and_share_the_time():
+    clips = [_c("aa1", "kurver", 0.2, 10.0), _c("ab2", "grupper", 0.9, 10.0)]
+    made = reels.pick(clips, ["ab", "aa1"], 50, "x")
+    assert [c.key for c in made.clips] == ["ab2", "aa1"] and made.duration == 20
+    assert reels.pick(clips, ["ab", "aa"], 10, "x").duration == 10
+    for key in ("a", "zz"):
+        with pytest.raises(ValueError):
+            reels.pick(clips, [key], 50, "x")
+
+
+def test_captions_wrap_evenly_and_take_turns():
+    lines = captions.wrap("one two three four five six seven", len, 30)
+    assert lines == ["one two three four", "five six seven"]
+    assert captions.wrap("extraordinarily long", len, 5) == ["extraordinarily", "long"]
+    assert set(captions.CAPTIONS) == {*reels.NAMES, reels.BEST}
+    assert captions.caption_for("kurver", 1) != captions.caption_for("kurver", 0)
+    assert [captions.caption_for("kurver", i, ["a", "b"]) for i in range(3)] == ["a", "b", "a"]
+
+
+def test_caption_is_drawn_inside_the_clear_area(tmp_path):
+    import cv2
+
+    for text in [t for texts in captions.CAPTIONS.values() for t in texts]:
+        alpha = cv2.imread(str(captions.draw(text, tmp_path / "t.png")), cv2.IMREAD_UNCHANGED)[:, :, 3]
+        x, y, w, h = cv2.boundingRect(alpha)
+        assert alpha.shape == (1920, 1080) and w > 300
+        assert x >= 100 and x + w <= 980 and y >= 1000 and y + h <= 1520
+
+
 def test_dates_can_be_a_year_or_a_month():
     assert reels._on("2026-08-15", ["2026"]) and reels._on("2026-08-15", ["2026-08"])
     assert reels._on("2026-08-15", ["2025", "2026-08-15"])
@@ -124,5 +155,23 @@ def test_reels_command(tmp_path, capsys):
     assert (out / "reels" / "over-60_2026-08-01_kurver" / "kurver-01.mp4").is_file()
     assert main(["reels", "-o", str(out), "--date", "2026", "--dry-run"]) == 0
     assert "kurver-01: 2 clips" in capsys.readouterr().out
+    # Text below the middle, the rest of the picture as it was.
+    def frame(path):
+        cap = cv2.VideoCapture(str(path))
+        ok, picture = cap.read()
+        assert ok
+        return picture
+
+    picked = out / "reels" / "udvalgt"
+    key = next(iter(json.loads((folder / "klip.json").read_text(encoding="utf-8")).values()))[0]
+    run = ["reels", "-o", str(out), "--clip", key[:8]]
+    assert main([*run, "--name", "bare"]) == 0
+    assert main([*run, "--name", "text", "--caption", "Hello there"]) == 0
+    assert sorted(p.name for p in picked.iterdir()) == ["bare.mp4", "text.mp4"]
+    changed = cv2.absdiff(frame(picked / "bare.mp4"), frame(picked / "text.mp4")).max(axis=2) > 60
+    assert changed[1350:1520].any() and not changed[:1300].any()
+    assert main(["reels", "-o", str(out), "--clip", "nope"]) == 1
+    assert main([*run, "--date", "2026"]) == 2
+    assert main([*run, "--name", "../x"]) == 2
     assert main(["reels", "-o", str(out), "--date", "../2026"]) == 2
     assert main(["reels", "-o", str(out), "--threshold", "160"]) == 2
