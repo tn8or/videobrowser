@@ -2,8 +2,8 @@
 
 ``videobrowser judge`` takes ``FRAMES`` frames spread over the file a
 moment was cut to (the short or vertical the rating page plays), at most
-``SIDE`` pixels on the long side, and asks a Claude model (``claude-haiku-5-5``
-by default, ``--model claude-sonnet-5-5`` for a sharper eye) what happens in
+``SIDE`` pixels on the long side, and asks a Claude model (``claude-sonnet-5-5``
+by default, ``--model claude-haiku-5-5`` is cheaper) what happens in
 it: a score from 0 to 10 and a few fixed yes/no labels (``LABELS``), plus a
 one-line reason for the rating page.
 
@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-DEFAULT_MODEL = "claude-haiku-5-5"
+DEFAULT_MODEL = "claude-sonnet-5-5"
 MODELS = ("claude-haiku-5-5", "claude-sonnet-5-5")
 # Bump when the prompt or the labels change: older answers are then not
 # used and the moments are judged again.

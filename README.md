@@ -698,12 +698,12 @@ each) with its weights.
 pip install -e ".[judge]"                 # the anthropic package
 videobrowser judge --dry-run              # what it would cost, no key needed
 videobrowser judge --voted                # the moments you voted on first
-videobrowser judge --model claude-sonnet-5-5 --budget 10
+videobrowser judge --budget 10            # every moment, for at most $10
 videobrowser judge --evaluate             # does it help the learned score?
 ```
 
 `judge.py` sends 4 frames spread over each moment's cut file (the short or
-vertical the rating page plays, long side 640 px) to Claude (Haiku 5.5 by
+vertical the rating page plays, long side 640 px) to Claude (Sonnet 5.5 by
 default) and asks for a score from 0 to 10, one word for what happens
 (overtaking, following close, cornering lean, empty track, ...), five fixed
 yes/no labels (a rider close by, a pass, deep lean, an incident, nothing
@@ -714,9 +714,10 @@ The key comes from `ANTHROPIC_API_KEY` or the file
 Answers are kept in the ratings database (table `judgments`) per moment,
 model and prompt version, so a moment is judged once and a rescan keeps the
 answer. `--budget` (default $5) stops a run before it spends more than that.
-With Haiku a moment costs about $0.0004, so every moment is well under $1;
-Sonnet is about 20 times that. Moments whose files are gone from this
-machine are skipped.
+With Sonnet a moment costs about $0.006, so 100 new ones are about $0.60;
+Haiku (`--model claude-haiku-5-5`) is about a twentieth of that. Only one
+model's answers are used, the one that judged the most moments, so stay with
+one. Moments whose files are gone from this machine are skipped.
 
 The learned score gets `judge_score` and one input per label, by the same
 half-the-votes rule as the looks; a moment nobody judged counts as an
