@@ -93,7 +93,7 @@ videobrowser scan ~/Movies/GoPro -o output
 
 # Then cut what you want from it (-o is always the same scan folder)
 videobrowser horizontals -o output            # landscape clips + RaceBox overlays
-videobrowser verticals -o output --no-overlay # 9:16 follow-cam clips, no overlay
+videobrowser verticals -o output              # 9:16 follow-cam clips, no overlay (--overlay adds it)
 videobrowser shorts -o output                 # per-day shorts (folders of clips)
 videobrowser facing -o output                 # re-read front/rear per camera, if a short has them swapped
 ```
@@ -121,13 +121,16 @@ output/
   full_sessions/YYYY-MM-DD/  # horizontals: one clip per RaceBox session, out-lap -> in-lap (FULL overlay)
   fastest_laps/YYYY-MM-DD/   # horizontals: fastest timed lap per session, +/-10s (FULL overlay)
   stats.sqlite               # horizontals: lap bests used for green/purple lap colouring
-  vertical/YYYY-MM-DD/       # verticals: 1080x1920 follow-cam copy of each highlight (VERTICAL overlay)
+  vertical/YYYY-MM-DD/       # verticals: 1080x1920 follow-cam copy of each highlight (no overlay; --overlay adds the VERTICAL one)
   shorts/YYYY-MM-DD/         # shorts: folders of clips per day + index.html overview (see "Shorts")
 ```
 
 `horizontals` and `verticals` keep clips and overlay renders whose file
 already exists, and only make the missing ones (re-cut all with `--force`) and remove files of clip windows a re-scan dropped. Both
-take `--date` (repeatable) and `--no-overlay`. Overlays only go on recordings
+take `--date` (repeatable). `horizontals` puts overlays on unless you pass
+`--no-overlay`; `verticals` only does with `--overlay`, and shorts and reels
+follow the vertical clips they are made from. Clips already cut stay as they
+are until `--force`. Overlays only go on recordings
 whose start time is sure: GoPro GPS time, or a clear RaceBox match from the
 scan. Rider following on verticals needs a scan from this version (the rider
 boxes are stored by `scan`); older scans get the corner-looking crop only. Scans from before this version
@@ -145,7 +148,7 @@ RaceBox session date. Recordings with no timestamp go under `unknown/`.
   lap timer with ON TRACK / BEHIND, last four laps with sector times, track map,
   speed, lean.
 
-- **Vertical** (`vertical/`): the compact elements laid out for 9:16 phone
+- **Vertical** (`vertical/`, with `verticals --overlay`): the compact elements laid out for 9:16 phone
   video, kept clear of the Reels / TikTok / Shorts UI. The 9:16 crop pans to
   follow the rider that triggered the clip (else any bike in view; a person
   only when no bike is, so a marshal does not pull it away), and
@@ -156,7 +159,7 @@ RaceBox session date. Recordings with no timestamp go under `unknown/`.
   GPS turn rate (left in a left-hander on a front camera, mirrored on a rear
   one). A helmet camera (no part of the bike in view) never does: the head
   already looks into the corner. It opens centred unless the subject is already in view. Without RaceBox sessions the overlay uses GoPro telemetry or
-  date/time; `--no-overlay` leaves it off entirely.
+  date/time.
 
 Corner entry/exit speeds are disabled in all variants.
 
@@ -204,7 +207,7 @@ point at another folder) and skip the network with `--no-fetch`.
 
 ```bash
 videobrowser horizontals -o output --no-overlay
-videobrowser verticals -o output --no-overlay
+videobrowser verticals -o output                 # never has them unless you pass --overlay
 ```
 
 ### 4. Custom font / stats location
@@ -248,7 +251,7 @@ track days.
 The clip options scan used to take (`--no-overlay`, `--no-vertical`,
 `--no-landscape`, `--no-clips`, `--no-shorts`) are still accepted and ignored.
 `horizontals` and `verticals` take `--date`, `--no-overlay` (alias
-`--no-racebox`), `--force`, `--sessions-dir`, `--font` and `--jobs` (clips cut
+`--no-racebox`; already the default for `verticals`, where `--overlay` turns them on), `--force`, `--sessions-dir`, `--font` and `--jobs` (clips cut
 at once, default CPU threads / 4, at most 4), plus `--min-speed` (40) and
 `--max-vehicle-share` (0.4), which leave out clips standing still or in the
 paddock, as the shorts do; `horizontals` also
@@ -345,6 +348,7 @@ videobrowser reels -o OUT --dry-run              # what would go in, and how man
 videobrowser reels -o OUT                        # clips scored 50% or more
 videobrowser reels -o OUT --threshold 70         # pickier
 videobrowser reels -o OUT --theme overhalinger --date 2026-08-15
+videobrowser reels -o OUT --date 2026            # a whole year, or a month: 2026-08
 ```
 
 They land in `OUT/reels/over-50/` (one folder per threshold, and one of
@@ -393,11 +397,10 @@ again:
 
 `rider_down`, `off_track` and `own_off_track` are found during the scan (`incidents.py`), so
 footage scanned before they existed needs `scan --force` to get them; the
-same goes for `rider_pass`. Each piece is the whole vertical clip that covers it (crop + HUD),
-copied; `klip.txt` says which part the moment is. A piece no clip covers
+same goes for `rider_pass`. Each piece is the whole vertical clip that covers it (with its
+overlay, if it has one), copied; `klip.txt` says which part the moment is. A piece no clip covers
 (e.g. the rear half of an overtake) is cut from the source with a crop that
-looks into the corner. For verticals without the telemetry HUD run
-`verticals --no-overlay`.
+looks into the corner, and never has the overlay.
 The scan drops events where the bike stands still (below 10 km/h GoPro GPS
 speed, `scan --min-speed`). `horizontals`, `verticals` and the shorts then
 all leave out clips and moments where the bike stands still or rides below

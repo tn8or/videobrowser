@@ -12,8 +12,8 @@ Windows where the bike stands still, rides below ``--min-speed`` or has a
 car in view (the paddock) are left out, by the same rule the shorts use.
 
 Overlays go only on recordings whose start time is sure (GoPro GPS time or
-a clear RaceBox match); ``--no-overlay`` turns them off altogether. A clip
-whose file already exists is kept unless ``--force``; files of windows a
+a clear RaceBox match). ``horizontals`` has them unless ``--no-overlay``,
+``verticals`` only with ``--overlay``. A clip whose file already exists is kept unless ``--force``; files of windows a
 re-scan dropped are removed.
 """
 

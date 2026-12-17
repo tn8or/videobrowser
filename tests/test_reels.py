@@ -66,6 +66,12 @@ def test_shorts_never_run_over_and_the_best_of_has_every_theme():
     assert (piece.start, piece.duration) == (3.0, 4.0)
 
 
+def test_dates_can_be_a_year_or_a_month():
+    assert reels._on("2026-08-15", ["2026"]) and reels._on("2026-08-15", ["2026-08"])
+    assert reels._on("2026-08-15", ["2025", "2026-08-15"])
+    assert not reels._on("2026-08-15", ["2025"]) and not reels._on("unknown", ["2026"])
+
+
 def test_piece_is_the_moment_inside_its_file():
     m = {"t_start": 100.0, "t_end": 108.0, "utc_start": 1000.0}
     assert reels._piece(m, {"start": 988.0}, Path("a"), 10, 40.0) == Piece(Path("a"), 12.0, 8.0)
@@ -116,4 +122,7 @@ def test_reels_command(tmp_path, capsys):
     assert main(["reels", "-o", str(out), "--threshold", "60", "--theme", "kurver", "--date", "2026-08-01"]) == 0
     assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
     assert (out / "reels" / "over-60_2026-08-01_kurver" / "kurver-01.mp4").is_file()
+    assert main(["reels", "-o", str(out), "--date", "2026", "--dry-run"]) == 0
+    assert "kurver-01: 2 clips" in capsys.readouterr().out
+    assert main(["reels", "-o", str(out), "--date", "../2026"]) == 2
     assert main(["reels", "-o", str(out), "--threshold", "160"]) == 2
