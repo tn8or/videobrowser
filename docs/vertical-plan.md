@@ -11,9 +11,10 @@ compact telemetry overlay laid out for Reels / TikTok / Shorts.
   position, otherwise a fixed centred crop. Riders in view (e.g. a corner exit
   ahead) outrank the puck, and a clip opens centred rather than on a subject
   that only appears later.
-- Without RaceBox session data, vertical clips still get GoPro GPMD speed/lean
-  and date/time when available. `--no-overlay` (alias `--no-racebox`) turns
-  every overlay off, verticals included.
+- Vertical clips have no overlay unless `verticals --overlay` is passed; the
+  overlay is for the long landscape clips, where `--no-overlay` (alias
+  `--no-racebox`) turns it off. With `--overlay` and no RaceBox session data,
+  they still get GoPro GPMD speed/lean and date/time when available.
 - `--no-vertical` disables the stage. `--no-clips` also skips it.
 - 1080p sources only give a 608x1080 crop (upscaled, a bit soft); 4K is fine.
 
