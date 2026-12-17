@@ -16,7 +16,8 @@ the moment. A theme with a single clip goes into "blandet". "bedste" is one
 short with the best clip of each theme in turn; its clips are also in their
 own theme's shorts.
 
-Every short has a caption (``captions.py``). ``--clip`` makes one short of
+Every short has a caption (``captions.py``), with ``--claude`` one that Claude
+writes from the clips (``writer.py``), along with ``<short>.txt`` to post. ``--clip`` makes one short of
 clips picked by hand instead, in ``OUT/reels/udvalgt/``.
 """
 
@@ -25,11 +26,11 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from videobrowser.captions import caption_for, draw
-from videobrowser.cuts import Piece, media_info, render_short
+from videobrowser.captions import GRADES, PUNCH_AT, Text, draw, text_for
+from videobrowser.cuts import Over, Piece, media_info, render_short
 from videobrowser.ratings import BAD_PICTURE, PADDOCK, UPSIDE_DOWN, WRONG_CAMERA, RatingsDB
 
 DEFAULT_THRESHOLD = 50.0
@@ -75,7 +76,7 @@ class ReelClip:
 class Reel:
     name: str
     clips: list[ReelClip]
-    caption: str = ""
+    text: Text = field(default_factory=Text)
 
     @property
     def duration(self) -> float:
@@ -220,7 +221,7 @@ def _is_hdr(path: Path) -> bool:
 def describe(reel: Reel) -> list[str]:
     return [
         f"{reel.name}: {len(reel.clips)} clips, {reel.duration:.0f} s",
-        *([f"  \"{reel.caption}\""] if reel.caption else []),
+        *(f'  "{t}"' for t in (reel.text.caption, reel.text.punchline) if t),
         *(f"  {c.score:.0%}  {c.day}  {c.key[:8]}  {c.piece.path.name}" for c in reel.clips),
     ]
 
@@ -241,12 +242,46 @@ def pick(clips: list[ReelClip], keys: list[str], seconds: float, name: str) -> R
 
 def _render(reel: Reel, folder: Path) -> Path:
     part = folder / f".{reel.name}.part.mp4"
-    text = folder / f".{reel.name}.part.png"
+    text, stills = reel.text, [folder / f".{reel.name}.{i}.part.png" for i in range(2)]
+    over = []
     try:
-        render_short([c.piece for c in reel.clips], part, draw(reel.caption, text) if reel.caption else None)
+        if text.caption and text.punchline:
+            over.append(Over(draw(text, stills[0], punched=False), 0, PUNCH_AT))
+            over.append(Over(draw(text, stills[1]), PUNCH_AT))
+        elif text.caption:
+            over.append(Over(draw(text, stills[0])))
+        render_short([c.piece for c in reel.clips], part, over, GRADES[text.grade])
     finally:
-        text.unlink(missing_ok=True)
+        for still in stills:
+            still.unlink(missing_ok=True)
+    post = folder / f"{reel.name}.txt"
+    post.unlink(missing_ok=True)  # an earlier run's
+    if text.post:
+        post.write_text(text.post + "\n", encoding="utf-8")
     return part.replace(folder / f"{reel.name}.mp4")
+
+
+def _write_texts(reels: list[Reel], out: Path, captions: list[str] | None, claude: bool, log) -> None:
+    """Gives every reel its text (see ``build``)."""
+    if captions == []:
+        return
+    if not claude:
+        for r in reels:
+            theme, _, i = r.name.rpartition("-")
+            r.text = text_for(theme, int(i) - 1, captions)
+        return
+    from videobrowser import writer
+
+    folder = out / "reels"
+    texts = writer.write(reels, writer.used_captions(folder), captions, log=log)
+    for r in reels:
+        r.text = texts[r.name]
+
+
+def _remember(reels: list[Reel], out: Path) -> None:
+    from videobrowser import writer
+
+    writer.remember(out / "reels", [r.text.caption for r in reels])
 
 
 def build(
@@ -254,14 +289,21 @@ def build(
     per_theme: int = DEFAULT_PER_THEME, themes: list[str] | None = None, days: list[str] | None = None,
     clip_seconds: float = DEFAULT_CLIP_SECONDS, dry_run: bool = False, log=print,
     captions: list[str] | None = None, picked: list[str] | None = None, name: str = PICKED,
+    claude: bool = False,
 ) -> list[Path]:
     """Make the shorts; returns the files written. *captions*: instead of
     the suggestions, None for those and [] for no text. *picked*: one short
-    *name* of these clips, whatever their score."""
+    *name* of these clips, whatever their score. *claude*: Claude writes
+    the texts; not on a dry run, as it costs money."""
     found = candidates(db, out, days, clip_seconds)
+    if claude and dry_run:
+        log("Claude writes the texts when the shorts are made; these are the suggestions")
     if picked:
         reel = pick(found, picked, seconds, name)
-        reel.caption = captions[0] if captions else ""
+        if claude and not dry_run:
+            _write_texts([reel], out, captions, True, log)
+        elif captions:
+            reel.text = Text(captions[0])
         for line in describe(reel):
             log(line)
         for c in reel.clips:
@@ -272,6 +314,8 @@ def build(
         folder = out / "reels" / PICKED
         folder.mkdir(parents=True, exist_ok=True)
         made = _render(reel, folder)
+        if claude:
+            _remember([reel], out)
         log(f"in {folder}")
         return [made]
     steps = sorted({0.4, 0.5, 0.6, 0.7, 0.8, threshold})
@@ -283,10 +327,7 @@ def build(
     if not reels:
         log("no clips to make a short of; try a lower --threshold")
         return []
-    if captions != []:
-        for r in reels:
-            theme, _, i = r.name.rpartition("-")
-            r.caption = caption_for(theme, int(i) - 1, captions)
+    _write_texts(reels, out, captions, claude and not dry_run, log)
     lines = [line for r in reels for line in describe(r)]
     if dry_run:
         for line in lines:
@@ -300,11 +341,14 @@ def build(
     for r in reels:
         written.append(_render(r, folder))
         log(f"{r.name}.mp4  {len(r.clips)} clips, {r.duration:.0f} s")
+    if claude and captions != []:
+        _remember(reels, out)
     # An earlier run's shorts that this one has no counterpart for.
     ours = re.compile(rf"({'|'.join([BEST, *NAMES])})-\d{{2,}}\.mp4")
     for old in folder.glob("*.mp4"):
         if ours.fullmatch(old.name) and old not in written:
             old.unlink()
+            old.with_suffix(".txt").unlink(missing_ok=True)
     (folder / "klip.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     (folder / "klip.json").write_text(
         json.dumps({r.name: [c.key for c in r.clips] for r in reels}, indent=1), encoding="utf-8"

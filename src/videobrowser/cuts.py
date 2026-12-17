@@ -47,6 +47,15 @@ class Piece:
 
 
 @dataclass
+class Over:
+    """A still on top of the picture from *start*, to *end* or the end."""
+
+    path: Path
+    start: float = 0.0
+    end: float | None = None
+
+
+@dataclass
 class SourcePiece:
     """*duration* seconds of an original file from *start* (the timeline).
     *rotation*: degrees the picture must turn to stand upright."""
@@ -103,7 +112,8 @@ def _common_fps(infos: list[MediaInfo]) -> Fraction:
 
 
 def render_command(
-    pieces: list[Piece], infos: list[MediaInfo], dest: Path, encoder: list[str], over: Path | None = None,
+    pieces: list[Piece], infos: list[MediaInfo], dest: Path, encoder: list[str],
+    over: list[Over] | None = None, grade: str = "",
 ) -> list[str]:
     """The ffmpeg command for ``render_short`` (one input per piece, then
     *over*)."""
@@ -129,22 +139,25 @@ def render_command(
             f"afade=t=in:d={fade:.3f},afade=t=out:st={max(0.0, piece.duration - fade):.3f}:d={fade:.3f}[a{i}]"
         )
     joined = "".join(f"[v{i}][a{i}]" for i in range(len(pieces)))
-    if over is None:
-        parts.append(f"{joined}concat=n={len(pieces)}:v=1:a=1[v][a]")
-    else:
-        cmd += ["-i", str(over)]
-        parts.append(f"{joined}concat=n={len(pieces)}:v=1:a=1[bare][a]")
-        parts.append(f"[bare][{len(pieces)}:v]overlay=0:0[v]")  # a still stays to the end
+    parts.append(f"{joined}concat=n={len(pieces)}:v=1:a=1[joined][a]")
+    parts.append(f"[joined]{grade or 'null'}[o0]")
+    over = over or []
+    for i, o in enumerate(over):
+        cmd += ["-i", str(o.path)]  # a still stays to the end
+        when = f"between(t,{o.start:g},{o.end:g})" if o.end is not None else f"gte(t,{o.start:g})"
+        parts.append(f"[o{i}][{len(pieces) + i}:v]overlay=0:0:enable='{when}'[o{i + 1}]")
+    parts.append(f"[o{len(over)}]null[v]")
     cmd += ["-filter_complex", ";".join(parts), "-map", "[v]", "-map", "[a]"]
     cmd += [*encoder, "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", str(AUDIO_RATE)]
     cmd += ["-movflags", "+faststart", str(dest)]
     return cmd
 
 
-def render_short(pieces: list[Piece], dest: Path, over: Path | None = None) -> Path:
+def render_short(pieces: list[Piece], dest: Path, over: list[Over] | None = None, grade: str = "") -> Path:
     """One 9:16 .mp4 of *pieces* (see the module docstring), NVENC when the
     machine has it. Pieces running past their file's end are shortened.
-    *over*: a see-through 1080x1920 picture laid on top the whole way."""
+    *over*: see-through 1080x1920 pictures laid on top. *grade*: an ffmpeg
+    filter for the picture under them."""
     infos = [media_info(p.path) for p in pieces]
     kept: list[tuple[Piece, MediaInfo]] = []
     for piece, info in zip(pieces, infos):
@@ -156,7 +169,7 @@ def render_short(pieces: list[Piece], dest: Path, over: Path | None = None) -> P
         raise RuntimeError("no piece left to render")
     last: Exception | None = None
     for encoder in _ENCODERS:
-        cmd = render_command([p for p, _ in kept], [i for _, i in kept], dest, encoder, over)
+        cmd = render_command([p for p, _ in kept], [i for _, i in kept], dest, encoder, over, grade)
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode == 0:
             return dest
