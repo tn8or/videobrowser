@@ -26,6 +26,11 @@ comparison weighing ``PAIR_WEIGHT`` of a vote; "equal" pulls the two
 together. The held-out check also reports how many held-out comparisons
 the model orders right (``cv_pair_accuracy``).
 
+Moments nobody voted on count too once the clip judge (``judge.py``) has
+scored them: Claude's score out of ten stands in for the vote
+(``judge_labels``), and gives way as soon as you vote. The held-out check is
+always on your own votes.
+
 The quick tags are learned from the pictures too (``tags.py``): each tag
 that can be told on unseen days gives an input, its probability
 (``tag_paddock`` etc.), worked out for a voted moment by a tag model that
@@ -87,9 +92,15 @@ KNN_TAU = 0.02
 KNN_MIN = 20  # voted moments with a picture before it counts
 KNN_PRIOR = 2.0  # pseudo-votes at the overall up rate, so few neighbours say little
 # What Claude saw in a few frames of the moment (``judge.py``): its score
-# and fixed yes/no labels. Same half-the-votes rule as the looks.
+# and fixed yes/no labels. Not inputs of a new model: ``shorts`` ranks
+# moments before they are judged, and a model that leans on the judge does
+# worse there (AUC 0.679 against 0.698 on 434 votes). Models trained while
+# they were inputs (v66, v67) still read them.
 JUDGE_NAMES = JUDGE_FEATURES
-USE_JUDGE = True
+USE_JUDGE = False
+# Claude's score also stands in for a vote on the moments nobody voted on:
+# each counts as this much of a vote, with score / 10 as its P(up).
+LABEL_WEIGHT = 1.0
 _NUMERIC = frozenset((*NUMERIC, *LOOK_NAMES, LIKED, *JUDGE_NAMES))
 # Inputs that join the model only once half the votes carry them.
 _HALF_RULE = (*LOOK_NAMES, LIKED, *JUDGE_NAMES)
@@ -122,7 +133,7 @@ def vectorize(features: dict) -> dict[str, float]:
     missing one gets a ``missing:`` flag instead), yes/no as 0/1, and one
     flag per theme, pace, camera and event type."""
     out: dict[str, float] = {}
-    for name in (*NUMERIC, *LOOK_NAMES, *(JUDGE_NAMES if USE_JUDGE else ())):
+    for name in (*NUMERIC, *LOOK_NAMES, *JUDGE_NAMES):
         value = features.get(name)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
             out[name] = float(value)
@@ -449,16 +460,58 @@ def comparison_set(db: RatingsDB, judge_model: str | None = None) -> list[Compar
     ]
 
 
+@dataclass
+class Labels:
+    """Claude's scores standing in for votes: feature snapshots, P(up) and
+    days of moments without a vote."""
+
+    feats: list[dict]
+    y: np.ndarray
+    days: list[str]
+
+    def without(self, days: set[str]) -> Labels:
+        keep = [i for i, d in enumerate(self.days) if d not in days]
+        return Labels([self.feats[i] for i in keep], self.y[keep], [self.days[i] for i in keep])
+
+
+def judge_labels(db: RatingsDB, judge_model: str | None = None) -> Labels:
+    """The clip judge's scores of the moments nobody voted on, on them or
+    on the same footage elsewhere (your own vote always wins). Recordings
+    that only copy another are left out, so footage counts once."""
+    judged = judge_answers(db.conn, judge_model)
+    rows = db.conn.execute(
+        """
+        SELECT clip_key, recording_id, features, date_label FROM clips WHERE clip_key NOT IN (
+            SELECT clip_key FROM (
+                SELECT clip_key, vote, ROW_NUMBER() OVER (
+                    PARTITION BY clip_key ORDER BY voted_at DESC, id DESC
+                ) AS n FROM votes
+            ) WHERE n = 1 AND vote != 0
+        ) ORDER BY clip_key
+        """
+    ).fetchall()
+    copied = db.copies()
+    rows = [r for r in rows if r["clip_key"] in judged and r["recording_id"] not in copied]
+    return Labels(
+        [judge_attach(json.loads(r["features"] or "{}"), judged[r["clip_key"]]) for r in rows],
+        np.array([judged[r["clip_key"]]["score"] / 10.0 for r in rows], dtype=float),
+        [r["date_label"] for r in rows],
+    )
+
+
 def fit(
     feats: list[dict],
     y: np.ndarray,
     w: np.ndarray | None = None,
     pairs: list[Comparison] | None = None,
     tags: list[set] | None = None,
+    labels: Labels | None = None,
 ) -> Model:
     """*pairs*: A-vs-B comparisons (Bradley-Terry term). *tags*: each
     moment's quick tags, to learn them from the pictures (``tags.build``)
-    and use their probabilities as inputs."""
+    and use their probabilities as inputs. *labels*: Claude's scores of
+    moments without a vote, ``LABEL_WEIGHT`` of a vote each; which inputs
+    join, the tags and ``looks_liked`` still go by the votes alone."""
     w = np.ones(len(y)) if w is None else w
     refs = Refs.build(feats, y, w)
     tagset, held = None, [{} for _ in feats]
@@ -474,10 +527,15 @@ def fit(
     # they would mostly stand for "the days that have pictures".
     names = [
         n for n in names
-        if n not in _HALF_RULE or 2 * sum(1 for v in vecs if n in v) >= len(vecs)
+        if (USE_JUDGE or n not in JUDGE_NAMES)
+        and (n not in _HALF_RULE or 2 * sum(1 for v in vecs if n in v) >= len(vecs))
     ]
     if LIKED not in names:
         refs = None
+    if labels is not None and len(labels.y):
+        vecs += [inputs(f, refs, tagset) for f in labels.feats]
+        y = np.concatenate([y, labels.y])
+        w = np.concatenate([w, np.full(len(labels.y), LABEL_WEIGHT)])
     # Numbers a moment lacks are NaN here: left out of the mean and spread,
     # then filled with the mean (0 once standardised).
     x = np.array(
@@ -526,6 +584,7 @@ def cross_validate(
     folds: int = FOLDS,
     pairs: list[Comparison] | None = None,
     tags: list[set] | None = None,
+    labels: Labels | None = None,
 ) -> dict:
     """Accuracy and AUC on held-out votes, None when too few. With *days*
     (and at least ``MIN_DAYS`` of them) whole days are held out, so the model
@@ -533,7 +592,8 @@ def cross_validate(
     folds (``cv_by`` "random"), which flatter it. *pairs* train each fold
     when neither moment lies on a held-out day; with whole days held out,
     the comparisons on held-out days give ``cv_pair_accuracy`` (equal ones
-    left out)."""
+    left out). *labels* (``judge_labels``) train each fold too, those on
+    held-out days left out; the test is always your own votes."""
     n = len(y)
     pairs = pairs or []
     by_day = days is not None and len(set(days)) >= MIN_DAYS
@@ -556,6 +616,7 @@ def cross_validate(
             [feats[i] for i in train], y[train], w[train],
             [c for c in pairs if not held & set(c.days)] if by_day else pairs,
             [tags[i] for i in train] if tags is not None else None,
+            labels.without(held) if labels is not None else None,
         )
 
     models = [fold_model(test) for test in tests]
@@ -591,10 +652,12 @@ def train(db: RatingsDB) -> dict | None:
     if len(y) < MIN_VOTES or len(set(y.tolist())) < 2:
         return None
     pairs = comparison_set(db)
-    model = fit(feats, y, w, pairs, tags)
+    labels = judge_labels(db)
+    model = fit(feats, y, w, pairs, tags, labels)
     metrics = {
         "n": int(len(y)), "up": int(y.sum()), "down": int(len(y) - y.sum()), "pairs": len(pairs),
-        **cross_validate(feats, y, w, days, pairs=pairs, tags=tags),
+        "labels": len(labels.y),
+        **cross_validate(feats, y, w, days, pairs=pairs, tags=tags, labels=labels),
     }
     if model.tagset is not None:
         metrics["tags"] = model.tagset.report

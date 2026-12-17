@@ -208,6 +208,45 @@ def test_rounds_go_to_the_days_where_a_vote_teaches_most():
     assert len(draw_round(moments, size=15, rng=random.Random(1))) == 15
 
 
+def test_rounds_prefer_moments_claude_and_the_score_disagree_on():
+    import random
+
+    from videobrowser.rate import draw_round
+
+    moments = [{**_m(f"k{n:02d}", 0.0, model=0.5 + n / 1000), "judge": {"score": 5}} for n in range(45)]
+    for n in (1, 16, 31):
+        moments[n]["judge"] = {"score": 10}
+    hits = sum(m["judge"]["score"] == 10 for s in range(50) for m in draw_round(moments, size=3, rng=random.Random(s)))
+    # At random each of the three comes up in 1 of 15; as one of three drawn, in 3 of 15.
+    assert hits > 20
+
+
+def test_very_low_judged_moments_are_not_asked():
+    from videobrowser.rate import worth_asking
+
+    assert worth_asking({"theme": "action", "judge": None})
+    assert worth_asking({"theme": "action", "judge": {"score": 2}})
+    assert not worth_asking({"theme": "action", "judge": {"score": 1}})
+    assert worth_asking({"theme": "action", "themes": ["action", "crash"], "judge": {"score": 0}})
+
+
+def test_server_leaves_low_judged_moments_out_of_rounds_only(server):
+    from videobrowser import judge
+    from videobrowser.ratings import RatingsDB
+
+    base, keys = server
+    db = RatingsDB.open()
+    judge.ensure_table(db.conn)
+    db.conn.execute(
+        "INSERT INTO judgments(clip_key, model, prompt_version, answer, judged_at) VALUES (?, ?, ?, ?, 'x')",
+        (keys["later"], judge.DEFAULT_MODEL, judge.PROMPT_VERSION, json.dumps({"score": 1})),
+    )
+    db.conn.commit()
+    db.close()
+    assert [m["key"] for m in json.loads(_get(base + "/api/moments")[2])] == [keys["moment"]]
+    assert keys["later"] in {m["key"] for m in json.loads(_get(base + "/api/moments?order=time")[2])}
+
+
 def test_day_votes_counts_ups_and_downs_per_day():
     from videobrowser.rate import day_votes
 

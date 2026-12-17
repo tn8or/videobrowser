@@ -498,7 +498,7 @@ def build_parser() -> argparse.ArgumentParser:
     judge_p = sub.add_parser(
         "judge", help="Have Claude look at a few frames of each moment and score it (a learned-score input)"
     )
-    judge_p.add_argument("--model", default=None, help="claude-haiku-5-5 (default) or claude-sonnet-5-5")
+    judge_p.add_argument("--model", default=None, help="claude-sonnet-5-5 (default) or claude-haiku-5-5")
     judge_p.add_argument("--dry-run", action="store_true", help="Read a few moments' frames and print the cost; call nothing")
     judge_p.add_argument("--voted", action="store_true", help="Only moments you voted on")
     judge_p.add_argument("--date", action="append", default=[], metavar="YYYY-MM-DD", help="Only this day (repeatable)")

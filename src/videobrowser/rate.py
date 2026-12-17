@@ -11,7 +11,8 @@ together" says a moment's cameras do not belong together (wrong sync), and
 the next ``shorts`` run leaves the other camera out. By default it
 goes in rounds of 15 unrated moments, mostly from the days with the fewest
 up/down votes so far (the score is learned within days), spread across each
-day's score and shown in random order; then the score is re-weighed
+day's score and shown in random order, leaving out what the clip judge
+scored 0 or 1 and preferring moments it and the learned score disagree on; then the score is re-weighed
 from the votes (``learn.py``) and the next round drawn. Stopping the server re-weighs once more.
 
 "A vs B" shows two moments of one day side by side: ← the left one is
@@ -75,6 +76,13 @@ NOVELTY_WEIGHT = 0.5
 # (one from each equal band of it) and shown in random order. After each
 # round the score is re-weighed (``reweigh``) and the next round drawn with it.
 ROUND_SIZE = 15
+# Rounds leave out moments the clip judge gave at most this many points of
+# ten: none of the first 26 of them got an up vote. Time, score and
+# uncertain order still show them.
+SKIP_JUDGED = 1
+# Each of a round's picks is the one of this many random moments that Claude
+# and the learned score disagree on most: there your vote settles something.
+DISAGREE_FROM = 3
 SMALL_DAY = 8  # moments (rated or not) a day needs to count in full when drawing a round
 # Two moments on one recording show the same footage when they overlap by
 # at least this share of the shorter one. Lower than ``themes.dedupe``'s
@@ -338,6 +346,24 @@ def _score(m: dict) -> float:
     return float(m["score"] or 0.0)
 
 
+def worth_asking(m: dict) -> bool:
+    """False for a moment the clip judge scored so low that a vote on it
+    says little. Our own crashes and off-track moments are always asked."""
+    from videobrowser.learn import NEVER_SKIP
+
+    score = (m.get("judge") or {}).get("score")
+    return score is None or score > SKIP_JUDGED or bool(NEVER_SKIP & set(m.get("themes") or [m.get("theme")]))
+
+
+def disagreement(m: dict) -> float:
+    """How far Claude's score and the learned one are apart, 0..1 (0 when
+    either is missing)."""
+    score = (m.get("judge") or {}).get("score")
+    if score is None or m["model_score"] is None:
+        return 0.0
+    return abs(score / 10.0 - float(m["model_score"]))
+
+
 def day_votes(moments: list[dict]) -> dict[str, tuple[int, int]]:
     """{day: (ups, downs)} among the rated *moments* (grouped, so the same
     footage counts once)."""
@@ -380,8 +406,9 @@ def draw_round(
     """The next round from *moments* (the unrated ones). *votes*: {day: (ups,
     downs)} so far (``day_votes``). The round goes to the days where a vote
     teaches the score most (``_allocate``); within a day it spans that day's
-    score, one moment at random from each equal band of it, so it does not
-    pick the same kind each time. A day with far more downs than ups draws
+    score, one moment from each equal band of it, so it does not pick the
+    same kind each time: of ``DISAGREE_FROM`` random ones, the one Claude and
+    the learned score disagree on most (``disagreement``). A day with far more downs than ups draws
     from its better-scoring part, and the other way round, since the rarer
     kind is what it lacks. Shuffled. Each is marked with its ``bucket``
     (high, medium or low: the third of the whole score it came from) and a
@@ -412,7 +439,11 @@ def draw_round(
         else:
             lack = ""
         m_ = len(idx)
-        picks = [idx[rng.randrange(b * m_ // k, (b + 1) * m_ // k)] for b in range(k)] if m_ > k else idx
+        bands = [idx[b * m_ // k : (b + 1) * m_ // k] for b in range(k)] if m_ > k else [[i] for i in idx]
+        picks = [
+            max(rng.sample(band, min(DISAGREE_FROM, len(band))), key=lambda i: disagreement(ranked[i]))
+            for band in bands
+        ]
         label = f"{day}: {u} up, {d} down" + (f" ({lack})" if lack else "")
         out += [{**ranked[i], "bucket": bucket(i), "day_note": label} for i in picks]
     rng.shuffle(out)
@@ -521,6 +552,7 @@ def reweigh(db: RatingsDB) -> str:
     auc = f", AUC {result['cv_auc']:.2f} on {kind}" if result.get("cv_auc") is not None else ""
     return (
         f"model v{result['version']} from {result['n']} votes ({result['up']} up, {result['down']} down{auc})"
+        + (f" and {result['labels']} of Claude's scores on moments without a vote" if result.get("labels") else "")
         + (f" and {result['pairs']} A-vs-B pair(s)" if result.get("pairs") else "")
         + (
             f", {result['cv_pair_accuracy']:.0%} of {result['cv_pairs']} held-out pairs in the right order"
@@ -719,6 +751,7 @@ class _Handler(BaseHTTPRequestHandler):
                 db = self._db()
                 try:
                     found = list_moments(db, day=q.get("day") or None, theme=q.get("theme") or None, under=self.under)
+                    found = [m for m in found if worth_asking(m)]
                     self._send_json(draw_pairs(found, compared_pairs(db) | self.skipped))
                 finally:
                     db.close()
@@ -751,6 +784,8 @@ class _Handler(BaseHTTPRequestHandler):
                         order="time" if order in ("rounds", "tags") else order,
                         under=self.under,
                     )
+                    if order in ("rounds", "tags"):
+                        found = [m for m in found if worth_asking(m)]
                     if order == "tags":
                         from videobrowser.learn import training_rows
                         from videobrowser.tags import tag_round

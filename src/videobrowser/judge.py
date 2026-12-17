@@ -2,8 +2,8 @@
 
 ``videobrowser judge`` takes ``FRAMES`` frames spread over the file a
 moment was cut to (the short or vertical the rating page plays), at most
-``SIDE`` pixels on the long side, and asks a Claude model (``claude-haiku-5-5``
-by default, ``--model claude-sonnet-5-5`` for a sharper eye) what happens in
+``SIDE`` pixels on the long side, and asks a Claude model (``claude-sonnet-5-5``
+by default, ``--model claude-haiku-5-5`` is cheaper) what happens in
 it: a score from 0 to 10 and a few fixed yes/no labels (``LABELS``), plus a
 one-line reason for the rating page.
 
@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-DEFAULT_MODEL = "claude-haiku-5-5"
+DEFAULT_MODEL = "claude-sonnet-5-5"
 MODELS = ("claude-haiku-5-5", "claude-sonnet-5-5")
 # Bump when the prompt or the labels change: older answers are then not
 # used and the moments are judged again.
@@ -449,7 +449,8 @@ def attach(features: dict, answer: dict | None) -> dict:
 def evaluate(db, model: str | None = None) -> list[str]:
     """Lines on how well the answers predict the votes: the raw score's AUC
     within each day (no training at all), each label's, and the learned
-    score's day-held-out AUC with and without the judge, on the same votes."""
+    score's day-held-out AUC on your votes, trained on them alone and with
+    Claude's scores standing in on the moments without a vote."""
     import numpy as np
 
     from videobrowser import learn
@@ -469,24 +470,10 @@ def evaluate(db, model: str | None = None) -> list[str]:
             a = learn._within_day_auc(y[has], v[has], d[has])
             share = v[has].mean()
             lines.append(f"  {name}: yes on {share:.0%}, AUC within days {a:.3f}" if a is not None else f"  {name}: too few")
-    old = learn.USE_JUDGE
-    try:
-        for use in (False, True):
-            learn.USE_JUDGE = use
-            cv = learn.cross_validate(feats, y, w, days, pairs=pairs, tags=tags)
-            lines.append(
-                f"learned score {'with' if use else 'without'} the judge: AUC on unseen days {cv.get('cv_auc')}, "
-                f"accuracy {cv.get('cv_accuracy')}"
-            )
-        if 10 <= has.sum() < len(y):
-            idx = np.flatnonzero(has)
-            sub = lambda xs: [xs[i] for i in idx]  # noqa: E731
-            for use in (False, True):
-                learn.USE_JUDGE = use
-                cv = learn.cross_validate(sub(feats), y[idx], w[idx], sub(days), pairs=pairs, tags=sub(tags))
-                lines.append(
-                    f"  judged moments only, {'with' if use else 'without'}: AUC on unseen days {cv.get('cv_auc')}"
-                )
-    finally:
-        learn.USE_JUDGE = old
+    labels = learn.judge_labels(db, model)
+    for name, extra in (("your votes alone", None), (f"your votes and {len(labels.y)} of Claude's scores", labels)):
+        cv = learn.cross_validate(feats, y, w, days, pairs=pairs, tags=tags, labels=extra)
+        lines.append(
+            f"learned score from {name}: AUC on unseen days {cv.get('cv_auc')}, accuracy {cv.get('cv_accuracy')}"
+        )
     return lines
