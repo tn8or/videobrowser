@@ -485,6 +485,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     nudge_p.add_argument("--clear", action="store_true", help="Forget the hand-set start: back to the automatic sync")
 
+    reels_p = sub.add_parser("reels", help="Finished 9:16 shorts of the best clips, one series per theme")
+    reels_p.add_argument("-o", "--out", type=Path, required=True, help="Scan output directory")
+    reels_p.add_argument("--threshold", type=float, default=50.0, metavar="PCT", help="Only clips scored at least this, 0-100 (default 50)")
+    reels_p.add_argument("--seconds", type=float, default=50.0, help="Max length of each short (default 50)")
+    reels_p.add_argument("--clip-seconds", type=float, default=10.0, help="Longest part of one clip to use, from its middle (default 10)")
+    reels_p.add_argument("--per-theme", type=int, default=3, metavar="N", help="At most this many shorts per theme, best first (default 3, 0: all)")
+    reels_p.add_argument(
+        "--theme", action="append", default=[],
+        choices=("bedste", "overhalinger", "taet-paa", "grupper", "kurver", "styrt-og-skred", "blandet"),
+        help="Only this theme (repeatable)",
+    )
+    reels_p.add_argument("--date", action="append", default=[], metavar="YYYY-MM-DD", help="Only clips from this day (repeatable)")
+    reels_p.add_argument("--dry-run", action="store_true", help="List the shorts and their clips; make nothing")
+
     vote = sub.add_parser("vote", help="Vote on the moment a cut file belongs to")
     vote.add_argument("path", type=Path, help="A short piece, vertical or landscape clip")
     vote.add_argument("vote", choices=("up", "down", "clear"))
@@ -589,6 +603,28 @@ def shorts_cmd(args: argparse.Namespace) -> int:
         picture_tags=not args.no_picture_tags,
         dedup=args.dedup,
     )
+    return 0
+
+
+def reels_cmd(args: argparse.Namespace) -> int:
+    from videobrowser import reels
+    from videobrowser.ratings import RatingsDB
+
+    out = args.out.expanduser().resolve()
+    if not out.is_dir():
+        print(f"no folder {out}", file=sys.stderr)
+        return 1
+    if not 0 <= args.threshold <= 100 or args.seconds <= 0 or args.clip_seconds <= 0:
+        print("--threshold is 0-100; --seconds and --clip-seconds must be over 0", file=sys.stderr)
+        return 2
+    db = RatingsDB.open()
+    try:
+        reels.build(
+            db, out, threshold=args.threshold / 100, seconds=args.seconds, per_theme=args.per_theme,
+            themes=args.theme or None, days=args.date or None, clip_seconds=args.clip_seconds, dry_run=args.dry_run,
+        )
+    finally:
+        db.close()
     return 0
 
 
@@ -1368,6 +1404,8 @@ def main(argv: list[str] | None = None) -> int:
         return scan_cmd(args)
     if args.cmd == "shorts":
         return shorts_cmd(args)
+    if args.cmd == "reels":
+        return reels_cmd(args)
     if args.cmd == "facing":
         return facing_cmd(args)
     if args.cmd == "search":

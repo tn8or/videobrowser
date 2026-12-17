@@ -337,6 +337,26 @@ Final Cut runs on another machine, `--fcp-path-map FROM=TO` rewrites where
 the files are, e.g.
 `--fcp-path-map "\\192.168.50.2\FinalCutDump=/Volumes/FinalCutDump"`.
 
+**Shorts of the best clips.** `reels` joins clips that are already cut into
+finished shorts, one series per theme, best clip first:
+
+```bash
+videobrowser reels -o OUT --dry-run              # what would go in, and how many clips at other thresholds
+videobrowser reels -o OUT                        # clips scored 50% or more
+videobrowser reels -o OUT --threshold 70         # pickier
+videobrowser reels -o OUT --theme overhalinger --date 2026-08-15
+```
+
+They land in `OUT/reels/over-50/` (one folder per threshold): `bedste-01.mp4`
+with the best of each theme in turn, then `overhalinger`, `taet-paa`,
+`grupper`, `kurver`, `styrt-og-skred` and `blandet`, up to three of each
+(`--per-theme`) and 50 s long (`--seconds`). `klip.txt` lists each short's
+clips. The score is the mean of the learned score and Claude's (`judge`). A
+down vote always leaves a clip out, an up vote lifts it into the upper half
+and a "great" is always in. The theme is what Claude saw, else the
+detector's. At most 10 s of each clip is used (`--clip-seconds`), and HDR
+clips are left out.
+
 **Cameras on one clock.** Every recording of a day starts from its GoPro GPS
 time. Overlapping recordings (front, rear, helmet) are then laid on top of
 each other by matching their GPS tracks, or on the RaceBox log when a session
