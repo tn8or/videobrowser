@@ -221,7 +221,9 @@ def build(
         for line in lines:
             log(line)
         return []
-    folder = out / "reels" / f"over-{threshold * 100:g}"
+    # A run for some themes or days gets its own folder, so it does not
+    # replace the shorts of everything.
+    folder = out / "reels" / "_".join([f"over-{threshold * 100:g}", *sorted(set(days or [])), *sorted(set(themes or []))])
     folder.mkdir(parents=True, exist_ok=True)
     written = []
     for r in reels:

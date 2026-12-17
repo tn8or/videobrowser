@@ -101,4 +101,9 @@ def test_reels_command(tmp_path, capsys):
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(folder / "kurver-01.mp4")],
         capture_output=True, text=True).stdout)
     assert abs(seconds - 4.0) < 0.2
+    # A run for one theme or day leaves the shorts of everything alone.
+    before = {p.name: p.read_bytes() for p in folder.iterdir()}
+    assert main(["reels", "-o", str(out), "--threshold", "60", "--theme", "kurver", "--date", "2026-08-01"]) == 0
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
+    assert (out / "reels" / "over-60_2026-08-01_kurver" / "kurver-01.mp4").is_file()
     assert main(["reels", "-o", str(out), "--threshold", "160"]) == 2

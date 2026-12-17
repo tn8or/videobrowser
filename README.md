@@ -347,8 +347,9 @@ videobrowser reels -o OUT --threshold 70         # pickier
 videobrowser reels -o OUT --theme overhalinger --date 2026-08-15
 ```
 
-They land in `OUT/reels/over-50/` (one folder per threshold): `bedste-01.mp4`
-with the best of each theme in turn, then `overhalinger`, `taet-paa`,
+They land in `OUT/reels/over-50/` (one folder per threshold, and one of
+its own for a run with `--theme` or `--date`; a rerun replaces the shorts in
+its folder): `bedste-01.mp4` with the best of each theme in turn, then `overhalinger`, `taet-paa`,
 `grupper`, `kurver`, `styrt-og-skred` and `blandet`, up to three of each
 (`--per-theme`) and 50 s long (`--seconds`). `klip.txt` lists each short's
 clips. The score is the mean of the learned score and Claude's (`judge`). A
