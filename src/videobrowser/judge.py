@@ -357,8 +357,13 @@ def run(db, client, model: str, items: list[Todo], workers: int = WORKERS, budge
         while futures:
             row = futures.pop(0).result()
             db.conn.execute(
-                "INSERT OR REPLACE INTO judgments(clip_key, model, prompt_version, source, frames, answer, error, "
-                "input_tokens, output_tokens, judged_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                # A failed try (--force) never replaces an answer we have.
+                "INSERT INTO judgments(clip_key, model, prompt_version, source, frames, answer, error, "
+                "input_tokens, output_tokens, judged_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(clip_key, model, prompt_version) DO UPDATE SET source = excluded.source, "
+                "frames = excluded.frames, answer = excluded.answer, error = excluded.error, "
+                "input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens, "
+                "judged_at = excluded.judged_at WHERE excluded.answer IS NOT NULL OR judgments.answer IS NULL",
                 row,
             )
             db.conn.commit()

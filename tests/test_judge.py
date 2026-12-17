@@ -121,6 +121,19 @@ def test_failures_are_stored_not_raised(tmp_path):
     assert len(judge.todo(db, "claude-haiku-5-5")[0]) == 1  # tried again next run
 
 
+def test_a_failed_rejudge_keeps_the_old_answer(tmp_path):
+    db = RatingsDB.open(tmp_path / "r.sqlite")
+    key = db.register(_rec(0, "2026-08-01", _video(tmp_path / "0.mp4")))
+    for fake in (FakeMessages(_answer(8)), FakeMessages(None, stop="max_tokens")):
+        items, _ = judge.todo(db, "claude-haiku-5-5", force=True)
+        judge.run(db, SimpleNamespace(messages=fake), "claude-haiku-5-5", items, log=lambda *_: None)
+    assert judge.answers(db.conn)[key]["score"] == 8
+    # A good answer still replaces the old one.
+    items, _ = judge.todo(db, "claude-haiku-5-5", force=True)
+    judge.run(db, SimpleNamespace(messages=FakeMessages(_answer(3))), "claude-haiku-5-5", items, log=lambda *_: None)
+    assert judge.answers(db.conn)[key]["score"] == 3
+
+
 def test_answers_come_from_one_model():
     import sqlite3
 
