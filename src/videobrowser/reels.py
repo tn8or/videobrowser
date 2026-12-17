@@ -257,8 +257,7 @@ def _render(reel: Reel, folder: Path) -> Path:
     post = folder / f"{reel.name}.md"
     post.unlink(missing_ok=True)  # an earlier run's
     if text.post:
-        caption = " ".join(t for t in (text.caption, text.punchline) if t)
-        post.write_text(f"{caption}\n\n{text.post}\n", encoding="utf-8")
+        post.write_text("\n\n".join(t for t in (text.caption, text.punchline, text.post) if t) + "\n", encoding="utf-8")
     return part.replace(folder / f"{reel.name}.mp4")
 
 
