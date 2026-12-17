@@ -380,7 +380,7 @@ clips has no text without `--caption` or `--claude`.
 With `--claude`, Claude looks at three frames of every clip and writes the
 captions, some with a punchline that comes in after three seconds, and picks
 the lettering, the place and the colours so the shorts do not all look alike.
-Beside each short, `<short>.txt` is a text to post it with. It does not repeat
+Beside each short, `<short>.md` has the same caption and a text to post it with. It does not repeat
 captions from earlier runs (`OUT/reels/tekster.json`). Needs the `judge` extra
 and key. Read the texts before posting: they are written from a few stills.
 

@@ -221,7 +221,7 @@ def test_reels_command(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(writer, "make_client", lambda: claude)
     if importlib.util.find_spec("anthropic"):
         assert main([*run, "--name", "written", "--claude"]) == 0
-        assert (picked / "written.txt").read_text(encoding="utf-8") == "Post #trackday\n"
+        assert (picked / "written.md").read_text(encoding="utf-8") == "Caption written Punch\n\nPost #trackday\n"
         grey = frame(picked / "written.mp4")[100:800]
         assert abs(grey[:, :, 0].astype(int) - grey[:, :, 2]).max() < 8
         assert writer.used_captions(out / "reels") == ["Caption written"]

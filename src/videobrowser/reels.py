@@ -17,7 +17,7 @@ short with the best clip of each theme in turn; its clips are also in their
 own theme's shorts.
 
 Every short has a caption (``captions.py``), with ``--claude`` one that Claude
-writes from the clips (``writer.py``), along with ``<short>.txt`` to post. ``--clip`` makes one short of
+writes from the clips (``writer.py``), along with ``<short>.md`` to post. ``--clip`` makes one short of
 clips picked by hand instead, in ``OUT/reels/udvalgt/``.
 """
 
@@ -254,10 +254,11 @@ def _render(reel: Reel, folder: Path) -> Path:
     finally:
         for still in stills:
             still.unlink(missing_ok=True)
-    post = folder / f"{reel.name}.txt"
+    post = folder / f"{reel.name}.md"
     post.unlink(missing_ok=True)  # an earlier run's
     if text.post:
-        post.write_text(text.post + "\n", encoding="utf-8")
+        caption = " ".join(t for t in (text.caption, text.punchline) if t)
+        post.write_text(f"{caption}\n\n{text.post}\n", encoding="utf-8")
     return part.replace(folder / f"{reel.name}.mp4")
 
 
@@ -348,7 +349,7 @@ def build(
     for old in folder.glob("*.mp4"):
         if ours.fullmatch(old.name) and old not in written:
             old.unlink()
-            old.with_suffix(".txt").unlink(missing_ok=True)
+            old.with_suffix(".md").unlink(missing_ok=True)
     (folder / "klip.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     (folder / "klip.json").write_text(
         json.dumps({r.name: [c.key for c in r.clips] for r in reels}, indent=1), encoding="utf-8"
