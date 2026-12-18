@@ -362,6 +362,28 @@ and a "great" is always in. The theme is what Claude saw, else the
 detector's. At most 10 s of each clip is used (`--clip-seconds`), and HDR
 clips are left out.
 
+Every short has a caption on the tarmac below the middle, clear of the apps'
+own buttons: a suggestion for its theme (`CAPTIONS` in `captions.py`), or your own.
+
+```bash
+videobrowser reels -o OUT --theme kurver --caption "All this effort to end up where I started"
+videobrowser reels -o OUT --claude              # Claude writes new ones
+videobrowser reels -o OUT --no-captions
+videobrowser reels -o OUT --clip f3f49b7d --clip 630665204e --name slower --caption "..."
+```
+
+`--caption` can be repeated; a theme's shorts then take turns. `--clip` makes
+one short of clips you pick, in that order, as `OUT/reels/udvalgt/NAME.mp4`.
+The keys are in the list from `--dry-run` and in `klip.txt`. A short of picked
+clips has no text without `--caption` or `--claude`.
+
+With `--claude`, Claude looks at three frames of every clip and writes the
+captions, some with a punchline that comes in after three seconds, and picks
+the lettering, the place and the colours so the shorts do not all look alike.
+Beside each short, `<short>.md` has the same caption and a text to post it with. It does not repeat
+captions from earlier runs (`OUT/reels/tekster.json`). Needs the `judge` extra
+and key. Read the texts before posting: they are written from a few stills.
+
 **Cameras on one clock.** Every recording of a day starts from its GoPro GPS
 time. Overlapping recordings (front, rear, helmet) are then laid on top of
 each other by matching their GPS tracks, or on the RaceBox log when a session

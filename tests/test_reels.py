@@ -1,10 +1,14 @@
+import importlib.util
+import json
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
+import cv2
 import pytest
 
-from videobrowser import reels
+from videobrowser import captions, reels, writer
 from videobrowser.cuts import Piece
 from videobrowser.ratings import ClipRecord, RatingsDB
 
@@ -66,6 +70,79 @@ def test_shorts_never_run_over_and_the_best_of_has_every_theme():
     assert (piece.start, piece.duration) == (3.0, 4.0)
 
 
+def test_picked_clips_keep_their_order_and_share_the_time():
+    clips = [_c("aa1", "kurver", 0.2, 10.0), _c("ab2", "grupper", 0.9, 10.0)]
+    made = reels.pick(clips, ["ab", "aa1"], 50, "x")
+    assert [c.key for c in made.clips] == ["ab2", "aa1"] and made.duration == 20
+    assert reels.pick(clips, ["ab", "aa"], 10, "x").duration == 10
+    for key in ("a", "zz"):
+        with pytest.raises(ValueError):
+            reels.pick(clips, [key], 50, "x")
+
+
+def test_captions_wrap_evenly_and_take_turns():
+    lines = captions.wrap("one two three four five six seven", len, 30)
+    assert lines == ["one two three four", "five six seven"]
+    assert captions.wrap("extraordinarily long", len, 5) == ["extraordinarily", "long"]
+    assert set(captions.CAPTIONS) == {*reels.NAMES, reels.BEST}
+    texts = [captions.text_for("kurver", i) for i in range(3)]
+    assert len({t.caption for t in texts}) == 3 and len({t.look for t in texts}) == 3
+    assert [captions.text_for("kurver", i, ["a", "b"]).caption for i in range(3)] == ["a", "b", "a"]
+
+
+def test_captions_are_drawn_inside_the_clear_area(tmp_path):
+    def box(text, punched=True):
+        alpha = cv2.imread(str(captions.draw(text, tmp_path / "t.png", punched)), cv2.IMREAD_UNCHANGED)[:, :, 3]
+        assert alpha.shape == (1920, 1080)
+        return cv2.boundingRect(alpha)
+
+    for caption in [t for texts in captions.CAPTIONS.values() for t in texts]:
+        for look in captions.LOOKS:
+            x, y, w, h = box(captions.Text(caption, "And then a punchline", look))
+            assert w > 300 and x >= 90 and x + w <= 990 and y >= 780 and y + h <= 1530
+            assert box(captions.Text(caption, "And then a punchline", look), False)[1] == y
+            x, y, w, h = box(captions.Text(caption, look=look, place="high"))
+            assert y >= 250 and y + h <= 900
+
+
+class _Claude:
+    """Answers with a text per reel of the request."""
+
+    def __init__(self, stop_reason="end_turn"):
+        self.stop_reason, self.requests = stop_reason, []
+        self.beta = self.messages = self
+
+    def create(self, **request):
+        self.requests.append(request)
+        names = request["output_config"]["format"]["schema"]["properties"]["reels"]["items"]["properties"]["name"]["enum"]
+        answer = {"reels": [
+            {"name": n, "caption": f"Caption {n}", "punchline": "Punch", "post": "Post #trackday",
+             "look": "label", "place": "low", "grade": "mono"} for n in names
+        ]}
+        return SimpleNamespace(
+            stop_reason=self.stop_reason, usage=SimpleNamespace(input_tokens=1000, output_tokens=100),
+            content=[SimpleNamespace(type="text", text=json.dumps(answer))],
+        )
+
+
+def test_claude_writes_a_text_per_reel(tmp_path, monkeypatch):
+    pytest.importorskip("anthropic")
+    monkeypatch.setattr(writer, "strip", lambda piece: b"jpeg")
+    made = [reels.Reel("kurver-01", [_c("a", "kurver", 0.9)]), reels.Reel("grupper-01", [_c("b", "grupper", 0.9)] * 2)]
+    claude = _Claude()
+    texts = writer.write(made, ["An old one"], client=claude, log=lambda _: None)
+    assert texts["grupper-01"].caption == "Caption grupper-01" and texts["grupper-01"].grade == "mono"
+    content = claude.requests[0]["messages"][0]["content"]
+    assert sum(c["type"] == "image" for c in content) == 3 and "An old one" in content[-1]["text"]
+    texts = writer.write(made, [], ["Mine"], client=claude, log=lambda _: None)
+    assert (texts["kurver-01"].caption, texts["kurver-01"].punchline) == ("Mine", "")
+    with pytest.raises(RuntimeError, match="refusal"):
+        writer.write(made, [], client=_Claude("refusal"), log=lambda _: None)
+    writer.remember(tmp_path, ["a", "b"])
+    writer.remember(tmp_path, ["a", "c"])
+    assert writer.used_captions(tmp_path) == ["b", "a", "c"]
+
+
 def test_dates_can_be_a_year_or_a_month():
     assert reels._on("2026-08-15", ["2026"]) and reels._on("2026-08-15", ["2026-08"])
     assert reels._on("2026-08-15", ["2025", "2026-08-15"])
@@ -89,7 +166,7 @@ def _video(path, color):
     )
 
 
-def test_reels_command(tmp_path, capsys):
+def test_reels_command(tmp_path, capsys, monkeypatch):
     from videobrowser.cli import main
 
     out = tmp_path / "out"
@@ -124,5 +201,33 @@ def test_reels_command(tmp_path, capsys):
     assert (out / "reels" / "over-60_2026-08-01_kurver" / "kurver-01.mp4").is_file()
     assert main(["reels", "-o", str(out), "--date", "2026", "--dry-run"]) == 0
     assert "kurver-01: 2 clips" in capsys.readouterr().out
+    # Text below the middle, the rest of the picture as it was.
+    def frame(path):
+        cap = cv2.VideoCapture(str(path))
+        ok, picture = cap.read()
+        assert ok
+        return picture
+
+    picked = out / "reels" / "udvalgt"
+    key = next(iter(json.loads((folder / "klip.json").read_text(encoding="utf-8")).values()))[0]
+    run = ["reels", "-o", str(out), "--clip", key[:8]]
+    assert main([*run, "--name", "bare"]) == 0
+    assert main([*run, "--name", "text", "--caption", "Hello there"]) == 0
+    assert sorted(p.name for p in picked.iterdir()) == ["bare.mp4", "text.mp4"]
+    changed = cv2.absdiff(frame(picked / "bare.mp4"), frame(picked / "text.mp4")).max(axis=2) > 60
+    assert changed[1350:1520].any() and not changed[:1300].any()
+    assert main([*run, "--claude", "--no-captions"]) == 2
+    claude = _Claude()
+    monkeypatch.setattr(writer, "make_client", lambda: claude)
+    if importlib.util.find_spec("anthropic"):
+        assert main([*run, "--name", "written", "--claude"]) == 0
+        assert (picked / "written.md").read_text(encoding="utf-8") == "Caption written\n\nPunch\n\nPost #trackday\n"
+        grey = frame(picked / "written.mp4")[100:800]
+        assert abs(grey[:, :, 0].astype(int) - grey[:, :, 2]).max() < 8
+        assert writer.used_captions(out / "reels") == ["Caption written"]
+        assert not list(picked.glob(".*"))
+    assert main(["reels", "-o", str(out), "--clip", "nope"]) == 1
+    assert main([*run, "--date", "2026"]) == 2
+    assert main([*run, "--name", "../x"]) == 2
     assert main(["reels", "-o", str(out), "--date", "../2026"]) == 2
     assert main(["reels", "-o", str(out), "--threshold", "160"]) == 2

@@ -507,6 +507,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Only this theme (repeatable)",
     )
     reels_p.add_argument("--date", action="append", default=[], metavar="YYYY[-MM[-DD]]", help="Only clips from this day, month or year (repeatable)")
+    reels_p.add_argument("--caption", action="append", default=[], metavar="TEXT", help="Text on the shorts instead of the suggested ones (repeatable: the shorts of a theme take turns)")
+    reels_p.add_argument("--claude", action="store_true", help="Claude writes the captions and a text to post from the clips, and picks each short's look (about $0.10-0.20 a run; same key as judge)")
+    reels_p.add_argument("--no-captions", action="store_true", help="No text on the shorts")
+    reels_p.add_argument("--clip", action="append", default=[], metavar="KEY", help="One short of these clips, in this order (repeatable; KEY as --dry-run lists it)")
+    reels_p.add_argument("--name", default="udvalgt", help="File name of the --clip short (default udvalgt)")
     reels_p.add_argument("--dry-run", action="store_true", help="List the shorts and their clips; make nothing")
 
     vote = sub.add_parser("vote", help="Vote on the moment a cut file belongs to")
@@ -630,12 +635,28 @@ def reels_cmd(args: argparse.Namespace) -> int:
     if not 0 <= args.threshold <= 100 or args.seconds <= 0 or args.clip_seconds <= 0:
         print("--threshold is 0-100; --seconds and --clip-seconds must be over 0", file=sys.stderr)
         return 2
+    if args.clip and (args.theme or args.date):
+        print("--clip picks the clips itself: leave out --theme and --date", file=sys.stderr)
+        return 2
+    if args.no_captions and (args.caption or args.claude):
+        print("--no-captions goes with neither --caption nor --claude", file=sys.stderr)
+        return 2
+    if not re.fullmatch(r"[\w-]+", args.name):
+        print("--name is letters, digits, - and _ only", file=sys.stderr)
+        return 2
     db = RatingsDB.open()
     try:
         reels.build(
             db, out, threshold=args.threshold / 100, seconds=args.seconds, per_theme=args.per_theme,
             themes=args.theme or None, days=args.date or None, clip_seconds=args.clip_seconds, dry_run=args.dry_run,
+            captions=[] if args.no_captions else args.caption or None, picked=args.clip or None, name=args.name,
+            claude=args.claude,
         )
+    except (ValueError, RuntimeError) as e:
+        if isinstance(e, ValueError) and not args.clip:
+            raise
+        print(e, file=sys.stderr)
+        return 1
     finally:
         db.close()
     return 0
