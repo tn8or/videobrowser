@@ -14,7 +14,7 @@
 #     -f Dockerfile.ci -t "ghcr.io/tn8or/videobrowser/ci:${PY}-bookworm-${HASH}" --push .
 # When bumping the minor: update .python-version, this tag, AND this digest
 # together (docker buildx imagetools inspect python:X.Y-bookworm).
-FROM python:3.14-bookworm@sha256:79db614891363dab29381bf6fd091cad93450a35e6dc2305465e327d7796bb0d
+FROM python:3.14-bookworm@sha256:93874800e80b1b5e6ad80d72bcbff3a022b9394ebdd5b4799afd69cf6b5be014
 
 ARG DOCKERFILE_HASH=unknown
 LABEL dockerfile.hash="${DOCKERFILE_HASH}"
